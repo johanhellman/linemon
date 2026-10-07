@@ -2195,6 +2195,27 @@ class Report(unittest.TestCase):
         self.assertNotIn('<script>', page)                                       # router text is escaped
         self.assertIn('&lt;script&gt;', page)
 
+    def test_time_in_each_router_state(self):
+        """Summed over the outages: here one capture 5 s into a 150 s outage, so 145 s in that state and
+        5 s not known."""
+        page = self.render()
+        self.assertIn('What the ISP router reported during these outages', page)
+        self.assertRegex(page, r'no IP &lt;script&gt;x&lt;/script&gt;</td><td class="num nw">2 min 25 s</td><td class="num">96.7 %')
+        self.assertRegex(page, r'not known \(before the first capture.*?</td><td class="num nw">5 s</td><td class="num">3.3 %')
+
+    def test_router_states_never_run_backwards(self):
+        """A capture in the slack after the outage ended counts at its end, not as a negative interval (review of #88)."""
+        caps = [{'time': self.at(10, 5), 'reason': 'outage-start', 'summary': 'A'},
+                {'time': self.at(12, 33), 'reason': 'outage-ongoing', 'summary': 'B'}]
+        states, _ = analyze.router_states(caps, self.at(10), self.at(12, 30))
+        self.assertEqual([(x, (u - f).total_seconds()) for x, f, u in states], [('A', 145.0), ('B', 0.0)])
+
+    def test_all_captures_failed_is_shown_as_not_known(self):
+        with open(os.path.join(self.tmp, 'captures.jsonl'), 'w') as f:
+            f.write(json.dumps({'time': self.at(10, 5).isoformat(), 'reason': 'outage-start', 'error': 'router not reachable'}) + '\n')
+        page = self.render()
+        self.assertRegex(page, r'not known \(before the first capture.*?</td><td class="num nw">2 min 30 s</td><td class="num">100.0 %')
+
     def test_spanish(self):
         page = self.render('es')
         self.assertIn('Informe de cortes', page)
