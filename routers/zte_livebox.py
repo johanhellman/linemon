@@ -114,11 +114,22 @@ def optics(pon):
     return {k: v for k, v in found.items() if v is not None}
 
 
+def first(page, *names):
+    """The first instance of the first object in `page` with one of `names`. The LED page's objects
+    were renamed by a router firmware update on 01/12/2026 (OBJ_GPONREGSTATUS_ID became
+    OBJ_GPONREGSTATUS_LED_ID, OBJ_LOS_INFO_ID became OBJ_LOS_LED_INFO_ID). A missing object raises
+    KeyError, so the capture fails and says so instead of reporting a guessed state."""
+    for name in names:
+        if page.get(name):
+            return page[name][0]
+    raise KeyError(' or '.join(names))
+
+
 def summarise(led, wan, pon=None):
     """Turn the parsed responses into linemon's hook output. `pon` (the FIBRA page) is optional:
     without it the capture has no optical power, but everything else."""
-    reg = int(led['OBJ_GPONREGSTATUS_ID'][0]['RegStatus'])
-    los = led.get('OBJ_LOS_INFO_ID', [{}])[0].get('LosInfo', '0') != '0'
+    reg = int(first(led, 'OBJ_GPONREGSTATUS_ID', 'OBJ_GPONREGSTATUS_LED_ID')['RegStatus'])
+    los = first(led, 'OBJ_LOS_INFO_ID', 'OBJ_LOS_LED_INFO_ID')['LosInfo'] != '0'
     leds = led.get('OBJ_LED_STA_ID', [{}])[0]
     internet = next((i for i in wan.get('ID_WAN_COMFIG', []) if 'INTERNET' in i.get('StrServList', '')),
                     next((i for i in wan.get('ID_WAN_COMFIG', []) if i.get('IsDefGW') == '1'), {}))

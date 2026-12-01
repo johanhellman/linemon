@@ -101,6 +101,17 @@ class LiveboxParsing(unittest.TestCase):
         self.assertNotIn('rx_power_dbm', s['details'])
         self.assertEqual(s['details']['onu_temp_c'], 40.0)
 
+    def test_led_objects_renamed_by_firmware_update(self):
+        s = self.summary('led_ok_fw2026.xml', 'wan_ok.xml')
+        self.assertTrue(s['ok'])
+        self.assertEqual(s['summary'], 'fibre O5 operational · no LOS · internet up')
+
+    def test_missing_loss_of_signal_object_fails_instead_of_guessing(self):
+        led = self.mod.parse_xml(fixture('led_ok.xml'))
+        del led['OBJ_LOS_INFO_ID']
+        with self.assertRaises(KeyError):
+            self.mod.summarise(led, self.mod.parse_xml(fixture('wan_ok.xml')))
+
     def test_router_error_response(self):
         with self.assertRaises(ValueError):
             self.mod.parse_xml('<ajax_response_xml_root><IF_ERRORSTR>SessionTimeout</IF_ERRORSTR></ajax_response_xml_root>')
