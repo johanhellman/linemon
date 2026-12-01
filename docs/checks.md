@@ -371,6 +371,9 @@ web pages do:
    (the *Parámetros del sistema > FIBRA* page, opened with `menuView&_tag=ospPoninfolStatus`)
    for the optical readings. That last page is optional: if it fails or the router is too
    slow for it, the capture keeps the rest and the journal says `optical power not read`.
+   The LED page names its objects `OBJ_GPONREGSTATUS_ID` and `OBJ_LOS_INFO_ID`, or, since a
+   firmware update in December 2026, `OBJ_GPONREGSTATUS_LED_ID` and `OBJ_LOS_LED_INFO_ID`; either
+   is read. If neither is there the capture fails with `unexpected response` rather than guess.
 3. **Log out** with `POST /?_type=loginData&_tag=logout_entry`.
 
 From the responses it reports:
