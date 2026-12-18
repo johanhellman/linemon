@@ -461,6 +461,33 @@ for example:
  "files": "captures/20261001T170604-outage-start"}
 ```
 
+### `speedtests.jsonl`
+
+Written by `speedtest.py`, the optional speed test ([README](../README.md#speed-tests-optional)).
+One JSON object per line. A `start` line is written and fsynced before a test loads the line,
+then a `result` or `error` line when it ends, so a test cut short by a power cut still marks
+its window (up to 150 s from its start, reported as *no result*). A test that wasn't run has
+one `skipped` line.
+
+```json
+{"time":"2026-01-01T12:00:00+01:00","event":"start","trigger":"timer"}
+{"time":"2026-01-01T12:00:25+01:00","trigger":"timer","event":"result","start":"2026-01-01T12:00:00+01:00",
+ "down_mbps":500.0,"up_mbps":400.0,"ping_ms":3.0,"jitter_ms":0.5,"loaded_down_ms":12.0,"loaded_up_ms":6.0,
+ "loss_pct":0.0,"server_id":12345,"server":"Example ISP, Madrid","url":"https://www.speedtest.net/result/c/…"}
+{"time":"…","event":"skipped","trigger":"timer","reason":"internet down"}
+```
+
+`trigger` is `timer` (the systemd unit) or `manual` (run by hand). Speeds are Mbit/s from
+Ookla's bytes per second; `ping_ms` is idle latency, `loaded_*_ms` the interquartile mean of
+latency while downloading and uploading; `loss_pct` is null when the server couldn't measure
+it. `reason` is one of `monitor not reporting`, `monitor cable down`, `ISP router not responding`,
+`internet down`; `error` one of `speed test failed`, `speed test timed out`, `unexpected reply`
+(details in `journalctl -u linemon-speedtest`).
+
+An internet outage that overlaps a test window (5 s either side) is marked "during a speed test"
+on the page and in the report. It still counts like any other outage: the mark says the test
+may have caused it, it doesn't decide that it did.
+
 ## Limitations
 
 - **One second resolution.** Outages shorter than about 3 seconds are not counted.

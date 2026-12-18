@@ -1,0 +1,20 @@
+[Unit]
+Description=linemon speed test (optional extra, Ookla)
+# Started by linemon-speedtest.timer, or by hand: sudo systemctl start linemon-speedtest
+After=network-online.target linemon.service
+
+[Service]
+Type=oneshot
+# Optional settings, e.g. SPEEDTEST_ARGS="--server 12345" (from 'speedtest -L'); see the README.
+EnvironmentFile=-/etc/default/linemon-speedtest
+ExecStart=/usr/bin/python3 /opt/linemon/speedtest.py --trigger timer $SPEEDTEST_ARGS
+# Root only to append to /var/lib/linemon like the monitor; nothing else on the system is writable.
+ProtectSystem=strict
+ReadWritePaths=/var/lib/linemon
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+# Ookla keeps its licence acceptance under $HOME; give it a throwaway one (the flags accept it on every run).
+Environment=HOME=/run/linemon-speedtest
+RuntimeDirectory=linemon-speedtest
+TimeoutStartSec=180

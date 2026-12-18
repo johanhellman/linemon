@@ -32,7 +32,8 @@ not a quiet exception.
    backed up (see `trim.py`).
 5. **Observe, don't interfere.** linemon only reads. It doesn't restart routers, change
    ISP equipment settings, or put meaningful load on the line, because any of these
-   would change the thing being measured or destroy evidence.
+   would change the thing being measured or destroy evidence. The one exception is the optional speed test
+   (off by default, its window marked; see the roadmap's M3 note).
 6. **Runs unattended on a stock Pi.** The core needs nothing beyond Raspberry Pi OS:
    Python's standard library and `ping`. It must survive reboots, power cuts, network
    changes and months of data without care.
@@ -49,7 +50,7 @@ not a quiet exception.
 |---|---|
 | Monitor the path from the home to the ISP and the internet | Monitor devices, Wi-Fi or traffic on the home network |
 | Read the ISP router's own status, read-only | Change router settings, restart equipment or work around faults |
-| Light probes (pings, DNS lookups, TTL-limited pings) | Speed tests or anything that loads the line (parked, see the roadmap) |
+| Light probes (pings, DNS lookups, TTL-limited pings); an optional speed test, off by default, whose window is marked | Load the line in any other way |
 | Serve a read-only status page on the local network | Expose itself to the internet or offer accounts and logins |
 | Send notifications the user configures | Phone home, collect telemetry or depend on a cloud service for the core |
 | Export data and reports for the user to share | Keep personal details (address, customer numbers) unless the user adds them |
@@ -83,6 +84,7 @@ default, and their absence is handled gracefully.
 | `analyze.py` | Outage analysis, CSV export, matching against a UniFi gateway's WAN log |
 | `web.py` | Read-only status page on port 8080 (service `linemon-web`, unprivileged); reuses `analyze.py` |
 | `routers/` | Capture hooks for specific ISP routers, e.g. `zte_livebox.py`; `template.py` to start a new one ([guide](docs/router-hooks.md)) |
+| `speedtest.py` | Optional extra: one Ookla speed test into `speedtests.jsonl` (timer `linemon-speedtest`, off by default; [README](README.md#speed-tests-optional)) |
 | `trim.py` | Deletes data from before a given time, with a backup first; only while the monitor is stopped |
 | `tools/browse.py` | Generates ordinary browsing traffic for a test agreed with the ISP; not part of the monitor |
 | `tools/pull.py` | Run on the user's computer: copies the data off the Pi with rsync over SSH, keeping files a trim made smaller |

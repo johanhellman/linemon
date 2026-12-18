@@ -57,6 +57,8 @@ Locate faults more precisely and measure line quality, including backup links an
 | [#13](https://github.com/johanhellman/linemon/issues/13) Monitor a backup link alongside the main line | 1 day | [#4](https://github.com/johanhellman/linemon/issues/4), [#5](https://github.com/johanhellman/linemon/issues/5) |
 | [#82](https://github.com/johanhellman/linemon/issues/82) A second vantage point behind the home router | 2 days + 3 days running | [#13](https://github.com/johanhellman/linemon/issues/13) (soft) |
 
+**Speed tests (done 2026-12-18, optional extra, off by default).** Parked until then: they load the line being measured (principle 5), and a Pi measuring its own speed may report its own limit. Built without a spike when an ISP asked for Ookla results against a named server during a fault case, and the owner decided to run them every 6 hours as well as on demand. What keeps them within the principles: Ookla's own native tool rather than Python (on a Pi 4 it reaches over 900 Mbit/s both ways, so the Pi isn't the limit on a 1 Gbit/s line), never started while linemon sees the line down, a window marked durably before the line is loaded, outages in it flagged but still counted, and only the figures kept. See `speedtest.py` and [checks](checks.md#speedtestsjsonl).
+
 ## M4 Integrations
 
 Work with the gateway, monitoring tools and routers people already have.
@@ -81,7 +83,6 @@ Considered and deliberately not on the roadmap for now. Each needs a new reason 
 
 | Idea | Why it is parked |
 |---|---|
-| Speed tests | They load the line being measured, can trigger the very faults linemon records, use data caps, and need a dependency. Conflicts with principle 5. A Pi measuring a fast line over TLS from Python may also report its own limit as the line's speed (not measured), which would undermine principle 2. If an ISP dispute is ever about speed, an on-demand tool in `tools/` run for an agreed test, like `browse.py`, fits better than a daily test. |
 | IPv6 probes | Can't be developed or tested until the ISP provides IPv6 on the line. Revisit then. |
 | Login for the web page | The page is designed for a trusted local network. Use a VPN or a reverse proxy for remote access instead of exposing linemon. |
 | Scripts for specific routers we don't have | Untestable without the hardware. The hook kit spike makes them possible for people who own those routers. |

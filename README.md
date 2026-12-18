@@ -208,6 +208,34 @@ python3 ~/linemon/tools/browse.py --summary ~/browse.csv
 It stops by itself after `--duration` seconds; `sudo systemctl stop linemon-browse` stops
 it early.
 
+## Speed tests (optional)
+
+Off by default. When an ISP asks for speed-test results, linemon can run Ookla speed tests
+over its own cable, so Wi-Fi and the home network play no part. They are an exception to
+"observe, don't interfere": each test loads the line for about 20 seconds. linemon marks
+that window, flags any outage that overlaps it ("during a speed test") instead of hiding it,
+and never starts a test while it already sees the line down.
+
+It needs Ookla's own command-line tool, which is proprietary and not part of linemon.
+Installing it means accepting [Ookla's licence and privacy terms](https://www.speedtest.net/about/eula),
+which is the user's decision; linemon passes `--accept-license --accept-gdpr` on every run.
+
+```bash
+# Ookla's tool, from https://www.speedtest.net/apps/cli (aarch64 for a 64-bit Pi OS)
+curl -fsSL https://install.speedtest.net/app/cli/ookla-speedtest-1.2.0-linux-aarch64.tgz -o /tmp/ookla.tgz
+sudo install -d /opt/linemon/ookla && sudo tar -xzf /tmp/ookla.tgz -C /opt/linemon/ookla speedtest
+/opt/linemon/ookla/speedtest --accept-license --accept-gdpr -L   # nearby servers and their ids
+echo 'SPEEDTEST_ARGS="--server 12345"' | sudo tee /etc/default/linemon-speedtest   # optional: always the same server
+sudo systemctl enable --now linemon-speedtest.timer                # every 6 hours
+sudo systemctl start linemon-speedtest                             # one test now (journalctl -u linemon-speedtest)
+```
+
+A test run straight from the script (`sudo /opt/linemon/speedtest.py --server 12345`) is
+marked "by hand". Results go to `speedtests.jsonl`; the web page shows them, and the
+[report](#a-report-to-send-to-your-isp) lists the tests in its period. Only the figures, the
+server and Ookla's result link are kept, not the IP addresses in Ookla's reply. To stop:
+`sudo systemctl disable --now linemon-speedtest.timer`.
+
 ## Web page
 
 Open `http://<monitor-address>:8080`. It refreshes every 10 seconds and shows:
@@ -218,6 +246,7 @@ Open `http://<monitor-address>:8080`. It refreshes every 10 seconds and shows:
 - the status of each target
 - the internet outages, newest first, with where the path broke
 - the latest raw events, with the duration of each outage
+- speed tests, if they are set up ([Speed tests](#speed-tests-optional))
 
 There is no login: anyone who can reach port 8080 can see the page, but it can't change
 anything.
@@ -348,6 +377,7 @@ Everything is in `/var/lib/linemon`:
 | `health.json` | Whether linemon trusts its own measurements right now, rewritten every 15 seconds. Changes to and from *unhealthy* are also in `events.csv`. |
 | `captures.jsonl` | The router's own status, if a router capture is set up |
 | `captures/` | Raw router responses from captures taken around outages |
+| `speedtests.jsonl` | Speed tests, if they are set up: when each ran and its figures |
 
 The formats are described in [docs/checks.md](docs/checks.md#data-files).
 
