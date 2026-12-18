@@ -766,6 +766,30 @@ class OngoingOutages(unittest.TestCase):
         self.assertEqual(d['internet_down_since'], row['start'])
 
 
+class EventsCache(unittest.TestCase):
+    """load_events keeps the parsed rows until events.csv changes (issue #102)."""
+
+    def test_rows_are_reparsed_when_the_file_changes(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        path = os.path.join(tmp, 'events.csv')
+        head = 'time,target,event,duration_s,detail\n'
+        with open(path, 'w') as f:
+            f.write(head + '2026-10-01T12:00:00.000+02:00,monitor,start,,\n')
+        first = analyze.load_events(tmp)
+        self.assertEqual(len(first), 1)
+        first.append('not a row')  # a caller changing its copy doesn't touch the cache
+        self.assertEqual(len(analyze.load_events(tmp)), 1)
+        with open(path, 'a') as f:  # appended, as the monitor does
+            f.write('2026-10-01T12:00:05.000+02:00,1.1.1.1,down,,\n')
+        self.assertEqual([r['event'] for r in analyze.load_events(tmp)], ['start', 'down'])
+        with open(path + '.new', 'w') as f:  # replaced with a file of the same size, as trim.py does
+            f.write(head + '2026-10-01T13:00:00.000+02:00,monitor,start,,\n'
+                    + '2026-10-01T13:00:05.000+02:00,8.8.8.8,down,,\n')
+        os.replace(path + '.new', path)
+        self.assertEqual([r['target'] for r in analyze.load_events(tmp)], ['monitor', '8.8.8.8'])
+
+
 class TornLastLine(unittest.TestCase):
     """A power cut can leave the last line of a CSV half written (issue #27)."""
 
@@ -2448,6 +2472,39 @@ class PathClassification(unittest.TestCase):
         self.assertEqual([(label, s) for label, s, _ in events], [('ISP router not responding', self.at(200))])
         self.assertIn('still down', analyze.describe_during(events))
         self.assertEqual(analyze.during(self.at(0), self.at(600), self.outages(gateway=[(700, 710)])), [])
+
+    def test_during_matches_a_linear_scan(self):
+        """during() bisects on the starts (issue #102); it must find what the old scan of every outage found."""
+        import random
+        rnd = random.Random(102)
+
+        def series(n):
+            t, out = 0, []
+            for _ in range(n):
+                t += rnd.randint(1, 300)
+                length = rnd.randint(1, 120)
+                out.append((t, t + length))
+                t += length
+            return out
+        link, gateway = series(300), series(300)
+        gateway[-1] = (gateway[-1][0], None)  # still down at the end of the data
+        outages = self.outages(link=link, gateway=gateway)
+
+        def linear(start, end):
+            latest = start + dt.timedelta(seconds=analyze.START_TOLERANCE_S)
+            found = [(label, s, e) for target, label in analyze.DURING_LABELS.items()
+                     for s, e, _ in outages.get(target, []) if latest < s <= end]
+            return sorted(found, key=lambda x: x[1])
+        for _ in range(500):
+            a = rnd.randint(-100, 60000)
+            b = a + rnd.choice([0, 3, 5, 6, 60, 900, 20000])
+            self.assertEqual(analyze.during(self.at(a), self.at(b), outages), linear(self.at(a), self.at(b)), (a, b))
+        # the edges: a start exactly at the tolerance is left out, one exactly at the end is in
+        s0 = link[10][0]
+        self.assertNotIn(('cable link down', self.at(s0)),
+                         [(lab, s) for lab, s, _ in analyze.during(self.at(s0 - analyze.START_TOLERANCE_S), self.at(s0 + 1), outages)])
+        self.assertIn(('cable link down', self.at(s0)),
+                      [(lab, s) for lab, s, _ in analyze.during(self.at(s0 - 100), self.at(s0), outages)])
 
     def test_nothing_down_is_beyond_the_hops(self):
         self.assertEqual(self.classify(), self.BEYOND)
