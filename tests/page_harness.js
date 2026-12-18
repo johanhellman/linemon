@@ -12,6 +12,7 @@ function el(tag) {
     replaceChildren(...c) { this.children = c.flatMap(x => x && x.children && x.tag === 'frag' ? x.children : [x]); },
     querySelector() { return el('x'); },
     get firstChild() { return this.children[0]; },
+    get lastChild() { return this.children[this.children.length - 1]; },
     set textContent(v) { this._text = String(v); }, get textContent() { return this._text; },
     set innerHTML(v) { this._html = v; }, get innerHTML() { return this._html || ''; },
     getContext() { return new Proxy({}, { get: () => () => ({ width: 0 }), set: () => true }); },
@@ -38,5 +39,7 @@ global.__refresh().then(() => {
     healthBanner: [g('health-banner').hidden, g('health-banner').className, g('health-banner').textContent],
     card: g('health-card').hidden, pill: [g('health-pill').textContent, g('health-pill').className],
     meta: g('health-meta').textContent, rows: (g('health-signals').children || []).length,
+    speed: [g('speed-card').hidden, g('speed-latest').textContent,
+      (g('speedtests').children || []).map(tr => tr.children.map(td => td.textContent + (td.children.length ? '[' + td.children[0].href + ']' : '')).join('|'))],
   }));
 }).catch(e => { console.log('ERROR ' + e.stack); process.exit(1); });

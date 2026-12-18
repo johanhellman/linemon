@@ -1,0 +1,11 @@
+[Unit]
+Description=linemon speed test every 6 hours (optional extra; off until enabled)
+
+[Timer]
+OnCalendar=*-*-* 00/6:00:00
+# Spread the start a little, so the tests don't always hit the same moment.
+RandomizedDelaySec=15min
+Persistent=false
+
+[Install]
+WantedBy=timers.target

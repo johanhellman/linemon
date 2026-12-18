@@ -29,7 +29,7 @@ fi
 install -d /opt/linemon /opt/linemon/routers /var/lib/linemon
 [ -d /etc/linemon ] || install -d -m 700 /etc/linemon
 install -m 644 linemon.conf.example /etc/linemon/linemon.conf.example
-install -m 755 linemon.py analyze.py web.py trim.py report.py /opt/linemon/
+install -m 755 linemon.py analyze.py web.py trim.py report.py speedtest.py /opt/linemon/
 # The exact version installed, read by the scripts and stated in evidence: a release (0.1.0) or, from a
 # git checkout between releases, what git describes (0.1.0-3-gabc1234). Run as root in a user's clone,
 # git needs to be told the directory is safe.
@@ -40,7 +40,9 @@ fi
 printf '%s\n' "$version" > /opt/linemon/VERSION
 chmod 644 /opt/linemon/VERSION
 install -m 755 routers/*.py /opt/linemon/routers/
-install -m 644 linemon.service linemon-web.service /etc/systemd/system/
+# The speed-test units are installed but never enabled here: speed tests are an optional extra
+# that needs Ookla's own tool and the user's acceptance of its terms (see the README).
+install -m 644 linemon.service linemon-web.service linemon-speedtest.service linemon-speedtest.timer /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable -q linemon linemon-web
 [ "$restart_monitor" = yes ] && systemctl restart linemon
@@ -55,6 +57,11 @@ echo "Web page: $(systemctl is-active linemon-web) at http://${address:-<pi-addr
 echo "NTP synchronised: $(timedatectl show -p NTPSynchronized --value)"
 echo "Router on eth0 right now: $(ip -4 route show default dev eth0 | awk '/default/ {print $3; exit}')"
 echo "Settings: $(sed -n 's/^  settings: //p' <<< "$check")"
+if systemctl is-enabled -q linemon-speedtest.timer 2>/dev/null; then
+    echo "Speed tests: on, every 6 hours$([ -x /opt/linemon/ookla/speedtest ] || echo ' - but /opt/linemon/ookla/speedtest is missing')"
+else
+    echo "Speed tests: off (optional, see 'Speed tests' in the README)"
+fi
 hook=$(sed -n 's/^  hook: //p' <<< "$check")
 if [ "$hook" != off ]; then
     echo "Router capture: on ($hook)"

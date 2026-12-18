@@ -1920,7 +1920,7 @@ class StaticChecks(unittest.TestCase):
         defined nowhere in the file, such as a missing import."""
         import ast
         import builtins
-        for name in ('linemon.py', 'analyze.py', 'web.py', 'trim.py', 'report.py', os.path.join('routers', 'zte_livebox.py'),
+        for name in ('linemon.py', 'analyze.py', 'web.py', 'trim.py', 'report.py', 'speedtest.py', os.path.join('routers', 'zte_livebox.py'),
                      os.path.join('tools', 'pull.py'), os.path.join('tools', 'browse.py')):
             with open(os.path.join(ROOT, name)) as f:
                 tree = ast.parse(f.read())
@@ -2343,6 +2343,23 @@ class PageScript(unittest.TestCase):
         out = self.page(raw='not json')
         self.assertEqual((out['healthBanner'][2], out['meta']), ('The monitor is not reporting its health.', 'No readable health report.'))
 
+    def test_speed_tests_card(self):
+        self.assertTrue(self.page()['speed'][0])  # hidden without tests
+        t = (self.now - dt.timedelta(minutes=30)).isoformat()
+        url = 'https://www.speedtest.net/result/c/' + '0' * 8 + '-0000-0000-0000-' + '0' * 12
+        with open(os.path.join(self.tmp, analyze.SPEEDTESTS), 'w') as f:
+            f.write(json.dumps({'time': t, 'event': 'start', 'trigger': 'timer'}) + '\n')
+            f.write(json.dumps({'time': t, 'event': 'result', 'start': t, 'trigger': 'timer', 'down_mbps': 940.8, 'up_mbps': 932.2,
+                                'ping_ms': 2.9, 'jitter_ms': 0.3, 'loaded_down_ms': 10.2, 'loaded_up_ms': 4.1, 'loss_pct': None,
+                                'server_id': 1, 'server': 'Example, Madrid', 'url': url}) + '\n')
+            f.write(json.dumps({'time': self.now.isoformat(), 'event': 'skipped', 'trigger': 'manual', 'reason': 'internet down'}) + '\n')
+        hidden, latest, rows = self.page()['speed']
+        self.assertFalse(hidden)
+        self.assertIn('940.8 Mbit/s down, 932.2 Mbit/s up, ping 2.9 ms, loss not measured', latest)
+        self.assertIn('skipped: internet down', rows[0])
+        self.assertIn('(by hand)', rows[0])
+        self.assertTrue(rows[1].endswith(f'|[{url}]'), rows[1])  # the link, made by the script
+
 
 class PathClassification(unittest.TestCase):
     """Which layer an internet outage is blamed on. The ISP hops are rate-limited, so a short blip
@@ -2612,3 +2629,164 @@ class HopProbeMethod(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class SpeedTests(unittest.TestCase):
+    """The optional speed test: speedtest.py with a fake Ookla tool, and how the results are read."""
+
+    URL = 'https://www.speedtest.net/result/c/12345678-90ab-cdef-1234-567890abcdef'
+    # Ookla CLI 1.2.0 --format=json, sanitised: the addresses are what must never be kept.
+    OOKLA = {'type': 'result', 'timestamp': '2026-12-18T18:29:51Z',
+             'ping': {'jitter': 0.312, 'latency': 2.874, 'low': 2.6, 'high': 3.4},
+             'download': {'bandwidth': 117600000, 'bytes': 1, 'elapsed': 7000, 'latency': {'iqm': 10.21, 'low': 3, 'high': 30, 'jitter': 1}},
+             'upload': {'bandwidth': 116525000, 'bytes': 1, 'elapsed': 7000, 'latency': {'iqm': 4.06, 'low': 3, 'high': 9, 'jitter': 0.5}},
+             'packetLoss': 0, 'isp': 'Example ISP',
+             'interface': {'internalIp': '192.0.2.11', 'name': 'eth0', 'macAddr': '02:00:00:00:00:01', 'isVpn': False, 'externalIp': '198.51.100.7'},
+             'server': {'id': 12345, 'host': 'speedtest.example.net', 'port': 8080, 'name': 'Example ISP', 'location': 'Madrid',
+                        'country': 'Spain', 'ip': '203.0.113.5'},
+             'result': {'id': '12345678-90ab-cdef-1234-567890abcdef', 'url': URL, 'persisted': True}}
+
+    def setUp(self):
+        import speedtest
+        self.st = speedtest
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.now = dt.datetime.now().astimezone().replace(microsecond=0)
+        self.events('')
+        with open(os.path.join(self.tmp, 'minute.csv'), 'w') as f:
+            f.write(f'minute,target,sent,lost,rtt_avg_ms,rtt_max_ms\n{self.now.replace(second=0).isoformat()},link,60,0,,\n')
+        self.calls = os.path.join(self.tmp, 'calls')
+        self.tool = os.path.join(self.tmp, 'speedtest')
+        self.fake_tool(json.dumps(self.OOKLA))
+
+    def events(self, rows):
+        with open(os.path.join(self.tmp, 'events.csv'), 'w') as f:
+            f.write(f'time,target,event,duration_s,detail\n{(self.now - dt.timedelta(hours=1)).isoformat()},monitor,start,,eth0\n' + rows)
+
+    def fake_tool(self, reply, code=0):
+        with open(self.tool, 'w') as f:
+            f.write(f'#!/bin/sh\necho "$@" >> {self.calls}\ncat <<\'EOF\'\n{reply}\nEOF\nexit {code}\n')
+        os.chmod(self.tool, 0o755)
+
+    def run_test(self, *extra):
+        import subprocess
+        return subprocess.run([sys.executable, os.path.join(ROOT, 'speedtest.py'), '--data', self.tmp, '--tool', self.tool, *extra],
+                              capture_output=True, text=True)
+
+    def lines(self):
+        with open(os.path.join(self.tmp, analyze.SPEEDTESTS)) as f:
+            return [json.loads(line) for line in f]
+
+    def test_a_test_keeps_the_figures_and_never_the_addresses(self):
+        r = self.run_test('--server', '12345')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        start, result = self.lines()
+        self.assertEqual((start['event'], start['trigger']), ('start', 'manual'))
+        self.assertEqual(result['start'], start['time'])
+        self.assertEqual({k: result[k] for k in ('event', 'down_mbps', 'up_mbps', 'ping_ms', 'jitter_ms', 'loaded_down_ms',
+                                                 'loaded_up_ms', 'loss_pct', 'server_id', 'server', 'url')},
+                         {'event': 'result', 'down_mbps': 940.8, 'up_mbps': 932.2, 'ping_ms': 2.9, 'jitter_ms': 0.3, 'loaded_down_ms': 10.2,
+                          'loaded_up_ms': 4.1, 'loss_pct': 0.0, 'server_id': 12345, 'server': 'Example ISP, Madrid', 'url': self.URL})
+        with open(os.path.join(self.tmp, analyze.SPEEDTESTS)) as f:
+            text = f.read()
+        for secret in ('192.0.2.11', '198.51.100.7', '203.0.113.5', '02:00:00', 'speedtest.example.net'):
+            self.assertNotIn(secret, text)
+        with open(self.calls) as f:
+            args = f.read().split()
+        for flag in ('--accept-license', '--accept-gdpr', '--format=json', '--interface=eth0', '--server-id=12345'):
+            self.assertIn(flag, args)
+
+    def test_no_test_while_the_line_is_down_or_the_monitor_silent(self):
+        down = (self.now - dt.timedelta(minutes=2)).isoformat()
+        self.events(''.join(f'{down},{h},down,,\n' for h in analyze.INTERNET_HOSTS))
+        self.assertEqual(self.run_test().returncode, 0)
+        self.assertEqual([(x['event'], x['reason']) for x in self.lines()], [('skipped', 'internet down')])
+        self.assertFalse(os.path.exists(self.calls))  # the tool never ran
+        self.events(f'{down},gateway,down,,\n')
+        self.run_test()
+        self.assertEqual(self.lines()[-1]['reason'], 'ISP router not responding')
+        self.events('')
+        with open(os.path.join(self.tmp, 'minute.csv'), 'w') as f:
+            f.write(f'minute,target,sent,lost,rtt_avg_ms,rtt_max_ms\n{(self.now - dt.timedelta(minutes=10)).isoformat()},link,60,0,,\n')
+        self.run_test()
+        self.assertEqual(self.lines()[-1]['reason'], 'monitor not reporting')
+        with open(os.path.join(self.tmp, 'minute.csv'), 'w') as f:  # fresh data, but the monitor stopped cleanly
+            f.write(f'minute,target,sent,lost,rtt_avg_ms,rtt_max_ms\n{self.now.replace(second=0).isoformat()},link,60,0,,\n')
+        self.events(f'{self.now.isoformat()},monitor,stop,,\n')
+        self.run_test()
+        self.assertEqual(self.lines()[-1]['reason'], 'monitor not reporting')
+        self.assertFalse(os.path.exists(self.calls))
+
+    def test_a_half_written_last_line_is_ended_not_joined(self):
+        with open(os.path.join(self.tmp, analyze.SPEEDTESTS), 'w') as f:
+            f.write('{"time": "half a li')
+        self.assertEqual(self.run_test().returncode, 0)
+        tests = analyze.load_speedtests(self.tmp)
+        self.assertEqual([t['event'] for t in tests], ['result'])
+        with open(os.path.join(self.tmp, analyze.SPEEDTESTS)) as f:
+            self.assertTrue(f.read().startswith('{"time": "half a li\n'))  # kept, not deleted
+
+    def test_a_failed_test_keeps_its_window_and_a_fixed_message(self):
+        self.fake_tool('[error] Cannot open socket: 198.51.100.7 timeout', code=2)
+        r = self.run_test()
+        self.assertEqual(r.returncode, 1)
+        start, end = self.lines()
+        self.assertEqual((end['event'], end['error'], end['start']), ('error', 'speed test failed', start['time']))
+        self.assertNotIn('198.51.100.7', json.dumps(self.lines()))
+        self.fake_tool('not json')
+        self.run_test()
+        self.assertEqual(self.lines()[-1]['error'], 'unexpected reply')
+
+    def test_loading_pairs_windows_marks_abandoned_and_keeps_only_plain_values(self):
+        at = lambda m: (self.now - dt.timedelta(minutes=m)).isoformat()
+        with open(os.path.join(self.tmp, analyze.SPEEDTESTS), 'w') as f:
+            for rec in ({'time': at(60), 'event': 'start'},                                  # power cut: never ended
+                        {'time': at(30), 'event': 'start', 'trigger': 'timer'},
+                        {'time': at(29), 'event': 'result', 'start': at(30), 'down_mbps': 'x', 'up_mbps': 900,
+                         'server': '<b>evil</b>', 'url': 'https://evil.example/', 'server_id': 7},
+                        {'time': at(20), 'event': 'start'},
+                        {'time': at(19), 'event': 'error', 'start': at(20), 'error': '/etc/secret: token=abc'},
+                        {'time': at(10), 'event': 'skipped', 'reason': 'rm -rf'},
+                        {'time': at(0), 'event': 'start'}):
+                f.write(json.dumps(rec) + '\n')
+            f.write('{"time": "half a li')
+        tests = analyze.load_speedtests(self.tmp, self.now)
+        self.assertEqual([t['event'] for t in tests], ['abandoned', 'result', 'error', 'skipped', 'running'])
+        self.assertEqual(tests[0]['end'] - tests[0]['start'], dt.timedelta(seconds=analyze.SPEEDTEST_MAX_S))
+        self.assertEqual((tests[1]['down_mbps'], tests[1]['up_mbps'], tests[1]['server'], tests[1]['url'], tests[1]['trigger']),
+                         (None, 900.0, None, None, 'timer'))
+        self.assertEqual((tests[2]['error'], tests[3]['reason']), ('speed test failed', 'unknown'))
+        self.assertIsNone(tests[4]['end'])
+
+    def test_outages_during_a_test_are_flagged_and_still_counted(self):
+        import report
+        import web
+        s, e = self.now - dt.timedelta(minutes=10), self.now - dt.timedelta(minutes=9, seconds=50)
+        self.events(''.join(f'{s.isoformat()},{h},down,,\n{e.isoformat()},{h},up,10,\n' for h in analyze.INTERNET_HOSTS))
+        with open(os.path.join(self.tmp, analyze.SPEEDTESTS), 'w') as f:
+            t0, t1 = (s - dt.timedelta(seconds=8)).isoformat(), (e + dt.timedelta(seconds=4)).isoformat()
+            f.write(json.dumps({'time': t0, 'event': 'start', 'trigger': 'timer'}) + '\n')
+            f.write(json.dumps(dict(self.st.figures(self.OOKLA), time=t1, event='result', start=t0, trigger='timer')) + '\n')
+        d = web.status(self.tmp)
+        self.assertEqual(d['speedtest_latest']['down_mbps'], 940.8)
+        self.assertEqual(d['internet']['total'], 1)
+        self.assertTrue(d['internet']['outages'][0]['speedtest'])
+        self.assertEqual(d['speedtests'][0]['down_mbps'], 940.8)
+        page = report.render(self.tmp, self.now - dt.timedelta(hours=1), self.now, 'es', now=self.now)
+        self.assertIn('durante un test de velocidad del propio monitor', page)
+        self.assertIn('Tests de velocidad', page)
+        self.assertIn('940,8 Mbit/s', page)
+        self.assertIn(self.URL, page)
+        # an outage well apart from the test isn't flagged
+        far = analyze.speedtest_during(analyze.load_speedtests(self.tmp, self.now), s - dt.timedelta(minutes=5), s - dt.timedelta(minutes=4))
+        self.assertEqual(far, [])
+
+    def test_the_units_are_installed_but_never_enabled(self):
+        with open(os.path.join(ROOT, 'install.sh')) as f:
+            script = f.read()
+        for name in ('speedtest.py', 'linemon-speedtest.service', 'linemon-speedtest.timer'):
+            self.assertTrue(os.path.exists(os.path.join(ROOT, name)), name)
+            self.assertIn(name, script)
+        self.assertNotIn('enable -q linemon-speedtest', script)
+        self.assertNotIn('enable --now linemon-speedtest', script)
+

@@ -160,6 +160,72 @@ def captures_since(captures, since):
     return captures[bisect.bisect_left(captures, since, key=lambda c: c['time']):]
 
 
+# Speed tests (speedtest.py, an optional extra). A test loads the line for about 20 seconds, so
+# outages and loss during one may be the test's own doing: they are flagged, never hidden.
+SPEEDTESTS = 'speedtests.jsonl'
+SPEEDTEST_MAX_S = 150  # the longest a test can hold the line: speedtest.py abandons it 30 s before
+SPEEDTEST_SLACK_S = 5  # probes are timed from their first failure, so allow a little either side
+SPEEDTEST_URL = re.compile(r'^https://www\.speedtest\.net/result/c/[0-9a-f-]{36}$')
+SPEEDTEST_PLAIN = re.compile(r"^[\w .,()'&-]{1,80}$")
+SPEEDTEST_REASONS = ('monitor not reporting', 'monitor cable down', 'ISP router not responding', 'internet down')
+SPEEDTEST_ERRORS = ('speed test failed', 'speed test timed out', 'unexpected reply')
+SPEEDTEST_NUMBERS = ('down_mbps', 'up_mbps', 'ping_ms', 'jitter_ms', 'loaded_down_ms', 'loaded_up_ms', 'loss_pct')
+
+
+def load_speedtests(data_dir, now=None):
+    """Speed tests from speedtests.jsonl, oldest first: {'start', 'end', 'event', 'trigger', ...}.
+
+    'event' is 'result' (with the figures), 'error', 'skipped' (no test was run; start == end),
+    'running', or 'abandoned' (a start with no end, e.g. a power cut: its window is the longest a
+    test can take). Only known fields and plain values are kept, so the page can show them as they are.
+    """
+    now = now or dt.datetime.now().astimezone()
+    try:
+        with open(os.path.join(data_dir, SPEEDTESTS), errors='replace') as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        return []
+    started, tests = {}, []
+    for line in lines:
+        try:
+            r = json.loads(line)
+            t, event = parse_time(r['time']), r['event']
+            trigger = r.get('trigger') if r.get('trigger') in ('manual', 'timer') else 'manual'
+            if event == 'start':
+                started[r['time']] = {'start': t, 'end': None, 'event': 'running', 'trigger': trigger}
+            elif event == 'skipped':
+                reason = r.get('reason') if r.get('reason') in SPEEDTEST_REASONS else 'unknown'
+                tests.append({'start': t, 'end': t, 'event': 'skipped', 'trigger': trigger, 'reason': reason})
+            elif event in ('result', 'error'):
+                test = started.pop(r['start'], None) or {'start': parse_time(r['start']), 'trigger': trigger}
+                test.update(end=t, event=event)
+                if event == 'error':
+                    test['error'] = r.get('error') if r.get('error') in SPEEDTEST_ERRORS else 'speed test failed'
+                else:
+                    for k in SPEEDTEST_NUMBERS:
+                        v = r.get(k)
+                        test[k] = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+                    test['server_id'] = r['server_id'] if isinstance(r.get('server_id'), int) else None
+                    test['server'] = r['server'] if isinstance(r.get('server'), str) and SPEEDTEST_PLAIN.match(r['server']) else None
+                    test['url'] = r['url'] if isinstance(r.get('url'), str) and SPEEDTEST_URL.match(r['url']) else None
+                tests.append(test)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue  # e.g. a line cut short by a power cut
+    for test in started.values():
+        if (now - test['start']).total_seconds() > SPEEDTEST_MAX_S:
+            test.update(event='abandoned', end=test['start'] + dt.timedelta(seconds=SPEEDTEST_MAX_S))
+        tests.append(test)
+    return sorted(tests, key=lambda x: x['start'])
+
+
+def speedtest_during(tests, start, end):
+    """The speed tests (not skipped ones) that overlap [start, end]; end None means still going."""
+    slack = dt.timedelta(seconds=SPEEDTEST_SLACK_S)
+    return [t for t in tests if t['event'] != 'skipped'
+            and (end is None or t['start'] <= end + slack)
+            and (t['end'] is None or start <= t['end'] + slack)]
+
+
 def session_starts(captures, tolerance=30):
     """When the router's internet session (re)started, from its reported uptime.
 

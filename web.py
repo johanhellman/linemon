@@ -138,6 +138,13 @@ def with_down_durations(events, now):
     return rows
 
 
+def speedtest_row(t):
+    """A speed test for the page: analyze.load_speedtests has already kept only known, plain values."""
+    out = {k: v for k, v in t.items() if k not in ('start', 'end')}
+    out.update(start=iso(t['start']), end=iso(t['end']))
+    return out
+
+
 _sessions_memo = {}
 
 
@@ -173,13 +180,15 @@ def status(data_dir):
     # Outages still in progress run until now, or until the last data if the monitor has stopped.
     open_end = last_data if stale else now
     internet = analyze.intersect_all([outages.get(h, []) for h in analyze.INTERNET_HOSTS], open_end=open_end)
+    tests = analyze.load_speedtests(data_dir, now)
     internet_rows = []
     for s, e, ongoing in reversed(internet):
         internet_rows.append({'start': iso(s), 'end': None if ongoing else iso(e), 'ongoing': ongoing,
                               'duration_s': round((e - s).total_seconds()),
                               'layer': analyze.classify(s, e, outages),
                               'during': analyze.describe_during(analyze.during(s, e, outages)),
-                              'router': analyze.router_during(captures, s, e)})
+                              'router': analyze.router_during(captures, s, e),
+                              'speedtest': bool(analyze.speedtest_during(tests, s, None if ongoing else e))})
     day_ago = now - dt.timedelta(hours=24)
     last_day = [r for r in internet_rows if analyze.parse_time(r['start']) >= day_ago]
     internet_down_since = next((r['start'] for r in internet_rows if r['ongoing']), None)
@@ -213,6 +222,8 @@ def status(data_dir):
             'outages': internet_rows[:200],
         },
         'series': minute_series(data_dir, day_ago),
+        'speedtests': [speedtest_row(t) for t in reversed(tests)][:30],
+        'speedtest_latest': next((speedtest_row(t) for t in reversed(tests) if t['event'] == 'result'), None),
         'events': recent,
     }
 
@@ -222,7 +233,7 @@ def status(data_dir):
 # kept longer, because parts of it depend on the time (an ongoing outage's length, stale data, a
 # health file that has stopped changing): a monitor that has stopped must show as stopped.
 CACHE_MAX_AGE = 10
-CACHE_FILES = ('events.csv', 'minute.csv', 'captures.jsonl', 'health.json')
+CACHE_FILES = ('events.csv', 'minute.csv', 'captures.jsonl', 'health.json', analyze.SPEEDTESTS)
 _cache = {'key': None, 'at': None, 'body': None}
 _cache_lock = threading.Lock()
 clock = time.monotonic  # replaced by tests
@@ -323,6 +334,17 @@ canvas { width:100%; height:150px; display:block }
     <div class="scroll" style="max-height:200px"><table><tbody id="sessions"></tbody></table></div>
   </div>
 
+  <div class="card" id="speed-card" hidden>
+    <h2>Speed tests</h2>
+    <p id="speed-latest"></p>
+    <p class="small muted" style="margin:0 0 6px">Ookla speed tests over the monitor's cable, every 6 hours when the timer is
+      on, plus any run by hand. Each loads the line for about 20 seconds: an outage that overlaps one is marked
+      "during a speed test". No test is run while the line is already down.</p>
+    <div class="scroll" style="max-height:260px"><table class="small"><thead><tr><th>Time</th><th class="num">Down</th><th class="num">Up</th>
+      <th class="num">Ping</th><th class="num">Loaded (down / up)</th><th class="num">Jitter</th><th class="num">Loss</th><th>Server</th><th>Result</th></tr></thead>
+    <tbody id="speedtests"></tbody></table></div>
+  </div>
+
   <div class="card" id="health-card" hidden>
     <h2>Monitor health <span class="pill" id="health-pill"></span></h2>
     <p class="small muted" id="health-meta"></p>
@@ -363,6 +385,9 @@ canvas { width:100%; height:150px; display:block }
         power (Rx, to the whole dBm) when the router reports it, and whether the router has an internet address.
         Each line is one state, in order, with the time since the outage began
         from when it was first seen until the next state was (about 30 s precise).</p>
+      <p class="small muted">"Speed tests" (only if set up): an Ookla speed test over the monitor's cable, every 6 hours
+        and by hand. It loads the line for about 20 seconds and is never started while the line is already down. An
+        outage that overlaps a test is marked "during a speed test" but still counted: the test may have caused it.</p>
     </details>
   </div>
 
@@ -479,7 +504,8 @@ async function refresh() {
   if (!s.outages.length) ob.appendChild(row(['No internet outages yet.']));
   s.outages.forEach(o => {
     const tr = row([fmtTime(o.start), o.ongoing ? 'ongoing' : fmtTime(o.end), fmtDur(o.duration_s),
-      (o.ongoing ? 'in progress: ' + o.layer : o.layer) + (o.during ? ' (during the outage: ' + o.during + ')' : ''),
+      (o.ongoing ? 'in progress: ' + o.layer : o.layer) + (o.during ? ' (during the outage: ' + o.during + ')' : '')
+        + (o.speedtest ? ' (during a speed test)' : ''),
       o.router], ['nw', 'nw', 'num nw', '', 'lines']);
     if (o.ongoing) tr.className = 'ongoing';
     ob.appendChild(tr);
@@ -499,6 +525,33 @@ async function refresh() {
     document.getElementById('sessions').replaceChildren(sb);
   }
   document.getElementById('outages').replaceChildren(ob);
+
+  const sc = document.getElementById('speed-card'), tests = d.speedtests || [];
+  sc.hidden = !tests.length;
+  if (tests.length) {
+    const ms = v => v == null ? '' : v + ' ms', mb = v => v == null ? '' : v + ' Mbit/s';
+    const last = d.speedtest_latest;
+    document.getElementById('speed-latest').textContent = last
+      ? `Latest: ${mb(last.down_mbps)} down, ${mb(last.up_mbps)} up, ping ${ms(last.ping_ms)}, loss ${last.loss_pct == null ? 'not measured' : last.loss_pct + ' %'} (${fmtTime(last.start)})`
+      : 'No completed test yet.';
+    const tb = document.createDocumentFragment();
+    tests.forEach(x => {
+      const when = fmtTime(x.start) + (x.trigger === 'manual' ? ' (by hand)' : '');
+      let tr;
+      if (x.event === 'result') {
+        tr = row([when, mb(x.down_mbps), mb(x.up_mbps), ms(x.ping_ms), `${ms(x.loaded_down_ms)} / ${ms(x.loaded_up_ms)}`,
+          ms(x.jitter_ms), x.loss_pct == null ? '' : x.loss_pct + ' %', x.server || '', ''],
+          ['nw', 'num nw', 'num nw', 'num nw', 'num nw', 'num nw', 'num nw', '', '']);
+        if (x.url) { const a = document.createElement('a'); a.href = x.url; a.rel = 'noopener noreferrer'; a.target = '_blank';
+          a.textContent = 'speedtest.net'; tr.lastChild.appendChild(a); }
+      } else {
+        const what = {skipped: 'skipped: ' + x.reason, error: x.error, running: 'running…', abandoned: 'no result (interrupted)'}[x.event] || x.event;
+        tr = row([when, what], ['nw', 'muted']); tr.lastChild.colSpan = 8;
+      }
+      tb.appendChild(tr);
+    });
+    document.getElementById('speedtests').replaceChildren(tb);
+  }
 
   const eb = document.createDocumentFragment();
   d.events.forEach(e => {

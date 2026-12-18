@@ -31,6 +31,12 @@ TEXT = {
         'list': 'Outages', 'start': 'Start', 'end': 'End', 'duration': 'Duration', 'layer': 'Where it broke',
         'router': 'What the ISP router reported', 'during': 'During the outage', 'ongoing': 'ongoing',
         'no_outages': 'No internet outages in this period.',
+        'in_speedtest': 'during a speed test run by the monitor',
+        'speed': 'Speed tests', 'speed_cols': ['Time', 'Download', 'Upload', 'Ping (idle)', 'Ping under load (down / up)',
+                                                'Jitter', 'Packet loss', 'Server', 'Result'],
+        'speed_note': 'Ookla speed tests run by the monitor over its own cable to the ISP router, so Wi-Fi and the '
+                      'home network play no part. Each test loads the line for about 20 seconds.',
+        'not_measured': 'not measured', 'skipped': 'not run', 'failed': 'no result',
         'method': 'How it was measured',
         'method_items': [
             'Once a second the monitor checks, over its own cable, its link, the ISP router, the first '
@@ -57,6 +63,12 @@ TEXT = {
         'list': 'Cortes', 'start': 'Inicio', 'end': 'Fin', 'duration': 'Duración', 'layer': 'Dónde se cortó',
         'router': 'Qué indicaba el router del operador', 'during': 'Durante el corte', 'ongoing': 'en curso',
         'no_outages': 'No hubo cortes de internet en este periodo.',
+        'in_speedtest': 'durante un test de velocidad del propio monitor',
+        'speed': 'Tests de velocidad', 'speed_cols': ['Hora', 'Bajada', 'Subida', 'Ping (en reposo)', 'Ping con carga (bajada / subida)',
+                                                       'Jitter', 'Pérdida de paquetes', 'Servidor', 'Resultado'],
+        'speed_note': 'Tests de velocidad de Ookla hechos por el monitor por su propio cable al router del operador, sin '
+                      'wifi ni red doméstica de por medio. Cada test carga la línea unos 20 segundos.',
+        'not_measured': 'no medida', 'skipped': 'no realizado', 'failed': 'sin resultado',
         'method': 'Cómo se midió',
         'method_items': [
             'Cada segundo el monitor comprueba, por su propio cable, su enlace, el router del operador, los dos '
@@ -81,6 +93,9 @@ TEXT = {
             ('no LOS', 'sin LOS'), ('signal OK', 'señal OK'), ('internet up', 'internet conectado'), ('no IP', 'sin IP'),
             ('fibre ', 'fibra '), ('router not reachable', 'router inaccesible'),
             ('reading status failed', 'lectura del estado fallida'),
+            ('monitor not reporting', 'monitor sin datos'), ('monitor cable down', 'cable del monitor desconectado'),
+            ('internet down', 'internet caído'), ('speed test failed', 'el test falló'),
+            ('speed test timed out', 'el test no terminó a tiempo'), ('unexpected reply', 'respuesta inesperada'),
         ],
     },
 }
@@ -108,14 +123,47 @@ def outages_in(data_dir, lo, hi, now):
         return []
     data_end = min(now, periods[-1][1] or now)
     captures = analyze.load_captures(data_dir)
+    tests = analyze.load_speedtests(data_dir, now)
     rows = []
     for s, e, ongoing in analyze.intersect_all([outages.get(h, []) for h in analyze.INTERNET_HOSTS], open_end=data_end):
         if lo <= s < hi:
             rows.append({'start': s, 'end': None if ongoing else e, 'duration_s': (e - s).total_seconds(),
                          'layer': analyze.classify(s, e, outages),
                          'during': analyze.describe_during(analyze.during(s, e, outages)),
-                         'router': analyze.router_during(captures, s, e)})
+                         'router': analyze.router_during(captures, s, e),
+                         'speedtest': bool(analyze.speedtest_during(tests, s, None if ongoing else e))})
     return rows
+
+
+def num(value, lang, unit):
+    if value is None:
+        return ''
+    text = f'{value:g} {unit}'
+    return text.replace('.', ',') if lang == 'es' else text
+
+
+def speed_section(data_dir, lo, hi, lang, now):
+    """The speed tests that began in [lo, hi), as HTML, or [] if there were none."""
+    t, esc = TEXT[lang], lambda text: html.escape(translate(str(text), lang))
+    tests = [x for x in analyze.load_speedtests(data_dir, now) if lo <= x['start'] < hi and x['event'] != 'running']
+    if not tests:
+        return []
+    out = [f'<h2>{esc(t["speed"])}</h2><p>{esc(t["speed_note"])}</p><table class="list"><tr>'
+           + ''.join(f'<th>{esc(c)}</th>' for c in t['speed_cols']) + '</tr>']
+    for x in tests:
+        if x['event'] == 'result':
+            loss = num(x['loss_pct'], lang, '%') if x['loss_pct'] is not None else t['not_measured']
+            link = f'<a href="{html.escape(x["url"])}">{html.escape(x["url"])}</a>' if x['url'] else ''
+            cells = [num(x['down_mbps'], lang, 'Mbit/s'), num(x['up_mbps'], lang, 'Mbit/s'), num(x['ping_ms'], lang, 'ms'),
+                     f"{num(x['loaded_down_ms'], lang, 'ms')} / {num(x['loaded_up_ms'], lang, 'ms')}",
+                     num(x['jitter_ms'], lang, 'ms'), loss, x['server'] or '']
+            out.append(f'<tr><td class="nw">{when(x["start"])}</td>' + ''.join(f'<td class="num nw">{esc(c)}</td>' for c in cells[:-1])
+                       + f'<td>{esc(cells[-1])}</td><td class="url">{link}</td></tr>')
+        else:
+            what = f"{t['skipped']}: {x['reason']}" if x['event'] == 'skipped' else f"{t['failed']}: {x.get('error', '')}".rstrip(': ')
+            out.append(f'<tr><td class="nw">{when(x["start"])}</td><td colspan="8">{esc(what)}</td></tr>')
+    out.append('</table>')
+    return out
 
 
 def render(data_dir, lo, hi, lang='en', now=None):
@@ -168,11 +216,14 @@ def render(data_dir, lo, hi, lang='en', now=None):
                    f'<th>{esc(t["layer"])}</th><th>{esc(t["router"])}</th></tr>')
         for r in rows:
             layer = esc(r['layer']) + (f'<br><small>{esc(t["during"])}: {esc(r["during"])}</small>' if r['during'] else '')
+            if r['speedtest']:
+                layer += f'<br><small>{esc(t["in_speedtest"])}</small>'
             out.append(f'<tr><td class="nw">{when(r["start"])}</td><td class="nw">{when(r["end"]) if r["end"] else esc(t["ongoing"])}</td>'
                        f'<td class="num nw">{esc(analyze.fmt_dur(r["duration_s"]))}</td><td>{layer}</td><td>{esc(r["router"]).replace(chr(10), "<br>")}</td></tr>')
         out.append('</table>')
     else:
         out.append(f'<p>{esc(t["no_outages"])}</p>')
+    out += speed_section(data_dir, lo, hi, lang, now)
     out.append(f'<h2>{esc(t["method"])}</h2><ul>' + ''.join(f'<li>{esc(item)}</li>' for item in t['method_items']) + '</ul>')
     out.append('</body></html>\n')
     return '\n'.join(out)
@@ -183,7 +234,7 @@ body { font: 13px/1.45 -apple-system, system-ui, sans-serif; color: #111; max-wi
 h1 { font-size: 20px } h2 { font-size: 15px; margin-top: 22px }
 table { border-collapse: collapse; margin: 6px 0 } th, td { text-align: left; padding: 3px 10px 3px 0; vertical-align: top }
 table.list th, table.list td { border-bottom: 1px solid #ddd } .num { text-align: right } .nw { white-space: nowrap }
-small { color: #555 } .note { color: #8a5a00 }
+small { color: #555 } .note { color: #8a5a00 } .url { word-break: break-all; font-size: 11px }
 @media print { body { margin: 0; max-width: none } tr { break-inside: avoid } }
 """
 
