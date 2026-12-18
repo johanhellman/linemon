@@ -238,7 +238,7 @@ def status(data_dir):
             'time': iso(latest['time']), 'reason': latest.get('reason'), 'ok': latest.get('ok'),
             'summary': latest.get('summary'), 'error': latest.get('error'),
             'sessions': [{'start': iso(s['start']), 'last_seen': iso(s['last_seen'])}
-                         for s in reversed(sessions(data_dir, since, captures))][:20],
+                         for s in sessions(data_dir, since, captures)[:-21:-1]],
         }
     return {
         'router_status': router_status,

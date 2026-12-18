@@ -402,10 +402,30 @@ def readable_event(row):
     return bool(row['target'] and row['event'])
 
 
+_events_cache = {}  # path -> (file identity, rows); guarded by _events_lock
+_events_lock = threading.Lock()
+
+
 def load_events(data_dir):
-    with open(os.path.join(data_dir, 'events.csv'), newline='') as f:
+    """events.csv's readable rows in time order.
+
+    The page asks every few seconds and calls this more than once per request, so the parsed rows
+    are kept until the file changes (identity, size or modification time). The result is a copy of
+    the list; don't modify the row dicts in it.
+    """
+    path = os.path.join(data_dir, 'events.csv')
+    st = os.stat(path)
+    ident = (st.st_ino, st.st_size, st.st_mtime_ns)
+    with _events_lock:
+        cached = _events_cache.get(path)
+        if cached and cached[0] == ident:
+            return list(cached[1])
+    with open(path, newline='') as f:
         rows = [r for r in csv.DictReader(f) if readable_event(r)]
-    return sorted(rows, key=lambda r: parse_time(r['time']))
+    rows.sort(key=lambda r: parse_time(r['time']))
+    with _events_lock:
+        _events_cache[path] = (ident, rows)
+    return list(rows)
 
 
 def gateways(rows):
@@ -599,8 +619,12 @@ def during(start, end, outages):
     Returns [(label, start, end or None if still down)], in time order.
     """
     latest = start + dt.timedelta(seconds=START_TOLERANCE_S)
-    found = [(label, s, e) for target, label in DURING_LABELS.items()
-             for s, e, _ in outages.get(target, []) if latest < s <= end]
+    found = []
+    for target, label in DURING_LABELS.items():
+        items = outages.get(target, [])  # in time order (see _overlapping), so bisect on the starts
+        i = bisect.bisect_right(items, latest, key=lambda x: x[0])
+        j = bisect.bisect_right(items, end, key=lambda x: x[0])
+        found += [(label, s, e) for s, e, _ in items[i:j]]
     return sorted(found, key=lambda x: x[1])
 
 
