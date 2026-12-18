@@ -2380,6 +2380,10 @@ class PageScript(unittest.TestCase):
         self.assertIn('skipped: internet down', rows[0])
         self.assertIn('(by hand)', rows[0])
         self.assertTrue(rows[1].endswith(f'|[{url}]'), rows[1])  # the link, made by the script
+        tile = self.page()['targets'][-1]
+        self.assertEqual(tile[0], 'tile stale')  # the last try was skipped
+        self.assertIn('941↓ / 932↑ Mbit/s · 2.9 ms · loss n/a · 30 min ago · last try skipped: internet down', tile[1])
+        self.assertIn(url, tile[1])
 
 
 class PathClassification(unittest.TestCase):
@@ -2802,12 +2806,76 @@ class SpeedTests(unittest.TestCase):
         far = analyze.speedtest_during(analyze.load_speedtests(self.tmp, self.now), s - dt.timedelta(minutes=5), s - dt.timedelta(minutes=4))
         self.assertEqual(far, [])
 
+    def test_the_page_button_is_rate_limited_in_the_script_too(self):
+        recent = (self.now - dt.timedelta(minutes=5)).isoformat()
+        with open(os.path.join(self.tmp, analyze.SPEEDTESTS), 'w') as f:
+            f.write(json.dumps({'time': recent, 'event': 'start', 'trigger': 'timer'}) + '\n')
+            f.write(json.dumps({'time': recent, 'event': 'error', 'start': recent, 'error': 'speed test failed'}) + '\n')
+        r = self.run_test('--trigger', 'page')
+        self.assertEqual(r.returncode, 0)
+        self.assertIn('less than 15 minutes', r.stdout)
+        self.assertFalse(os.path.exists(self.calls))
+        self.assertEqual(len(self.lines()), 2)  # nothing recorded: pressing the button again is not an event
+        self.assertEqual(self.run_test('--trigger', 'timer').returncode, 0)  # the timer isn't limited
+        self.assertEqual(self.lines()[-1]['event'], 'result')
+
+    def button(self, enabled=True):
+        import web
+        unit = os.path.join(self.tmp, 'unit.path')
+        if enabled:
+            open(unit, 'w').close()
+        for name, value in (('SPEEDTEST_BUTTON_UNIT', unit), ('SPEEDTEST_REQUEST', os.path.join(self.tmp, 'request'))):
+            old = getattr(web, name)
+            setattr(web, name, value)
+            self.addCleanup(setattr, web, name, old)
+        return web
+
+    def test_the_button_leaves_one_request_and_respects_the_limit(self):
+        web = self.button(enabled=False)
+        self.assertEqual(web.request_speedtest(self.tmp)[0], 404)
+        self.assertIsNone(web.status(self.tmp)['speedtest_button'])
+        web = self.button()
+        self.assertEqual(web.request_speedtest(self.tmp)[0], 202)
+        self.assertTrue(os.path.exists(web.SPEEDTEST_REQUEST))
+        self.assertEqual(web.status(self.tmp)['speedtest_button'], {'requested': True, 'running': False, 'next_allowed': None})
+        self.assertEqual(web.request_speedtest(self.tmp)[0], 409)  # a second press while it is pending
+        os.remove(web.SPEEDTEST_REQUEST)
+        self.assertEqual(self.run_test('--trigger', 'page').returncode, 0)
+        self.assertEqual(self.lines()[-1]['trigger'], 'page')
+        self.assertEqual(web.request_speedtest(self.tmp)[0], 429)
+        self.assertIsNotNone(web.status(self.tmp)['speedtest_button']['next_allowed'])
+
+    def test_the_endpoint_wants_the_pages_own_header(self):
+        import urllib.request
+        import web
+        self.button()
+        web.Handler.data_dir = self.tmp
+        server = ThreadingHTTPServer(('127.0.0.1', 0), web.Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f'http://127.0.0.1:{server.server_port}/api/speedtest'
+
+        def post(headers):
+            try:
+                with urllib.request.urlopen(urllib.request.Request(url, data=b'', method='POST', headers=headers)) as r:
+                    return r.status
+            except urllib.error.HTTPError as e:
+                e.close()
+                return e.code
+        self.assertEqual(post({}), 403)
+        self.assertEqual(post({'X-Linemon': 'speedtest', 'Origin': 'http://evil.example'}), 403)
+        self.assertEqual(post({'X-Linemon': 'speedtest', 'Origin': f'http://127.0.0.1:{server.server_port}'}), 202)
+        self.assertEqual(post({'X-Linemon': 'speedtest'}), 409)
+
     def test_the_units_are_installed_but_never_enabled(self):
         with open(os.path.join(ROOT, 'install.sh')) as f:
             script = f.read()
-        for name in ('speedtest.py', 'linemon-speedtest.service', 'linemon-speedtest.timer'):
+        for name in ('speedtest.py', 'linemon-speedtest.service', 'linemon-speedtest.timer',
+                     'linemon-speedtest-page.service', 'linemon-speedtest-page.path'):
             self.assertTrue(os.path.exists(os.path.join(ROOT, name)), name)
             self.assertIn(name, script)
         self.assertNotIn('enable -q linemon-speedtest', script)
         self.assertNotIn('enable --now linemon-speedtest', script)
+        self.assertNotIn('enable -q linemon-speedtest-page', script)
 

@@ -477,7 +477,7 @@ one `skipped` line.
 {"time":"…","event":"skipped","trigger":"timer","reason":"internet down"}
 ```
 
-`trigger` is `timer` (the systemd unit) or `manual` (run by hand). Speeds are Mbit/s from
+`trigger` is `timer` (the systemd timer), `page` (the page's button) or `manual` (run by hand). A press of the button within 15 minutes of the last test's start (`SPEEDTEST_GAP_S`) runs nothing and records nothing. Speeds are Mbit/s from
 Ookla's bytes per second; `ping_ms` is idle latency, `loaded_*_ms` the interquartile mean of
 latency while downloading and uploading; `loss_pct` is null when the server couldn't measure
 it. `reason` is one of `monitor not reporting`, `monitor cable down`, `ISP router not responding`,

@@ -169,6 +169,7 @@ SPEEDTEST_URL = re.compile(r'^https://www\.speedtest\.net/result/c/[0-9a-f-]{36}
 SPEEDTEST_PLAIN = re.compile(r"^[\w .,()'&-]{1,80}$")
 SPEEDTEST_REASONS = ('monitor not reporting', 'monitor cable down', 'ISP router not responding', 'internet down')
 SPEEDTEST_ERRORS = ('speed test failed', 'speed test timed out', 'unexpected reply')
+SPEEDTEST_GAP_S = 15 * 60  # the page's button may start a test at most this often
 SPEEDTEST_NUMBERS = ('down_mbps', 'up_mbps', 'ping_ms', 'jitter_ms', 'loaded_down_ms', 'loaded_up_ms', 'loss_pct')
 
 
@@ -190,7 +191,7 @@ def load_speedtests(data_dir, now=None):
         try:
             r = json.loads(line)
             t, event = parse_time(r['time']), r['event']
-            trigger = r.get('trigger') if r.get('trigger') in ('manual', 'timer') else 'manual'
+            trigger = r.get('trigger') if r.get('trigger') in ('manual', 'timer', 'page') else 'manual'
             if event == 'start':
                 started[r['time']] = {'start': t, 'end': None, 'event': 'running', 'trigger': trigger}
             elif event == 'skipped':
@@ -216,6 +217,11 @@ def load_speedtests(data_dir, now=None):
             test.update(event='abandoned', end=test['start'] + dt.timedelta(seconds=SPEEDTEST_MAX_S))
         tests.append(test)
     return sorted(tests, key=lambda x: x['start'])
+
+
+def speedtest_last_start(tests):
+    """When the latest test that actually loaded the line started (not skipped ones), or None."""
+    return next((t['start'] for t in reversed(tests) if t['event'] != 'skipped'), None)
 
 
 def speedtest_during(tests, start, end):

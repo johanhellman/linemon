@@ -42,7 +42,8 @@ chmod 644 /opt/linemon/VERSION
 install -m 755 routers/*.py /opt/linemon/routers/
 # The speed-test units are installed but never enabled here: speed tests are an optional extra
 # that needs Ookla's own tool and the user's acceptance of its terms (see the README).
-install -m 644 linemon.service linemon-web.service linemon-speedtest.service linemon-speedtest.timer /etc/systemd/system/
+install -m 644 linemon.service linemon-web.service linemon-speedtest.service linemon-speedtest.timer \
+    linemon-speedtest-page.service linemon-speedtest-page.path /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable -q linemon linemon-web
 [ "$restart_monitor" = yes ] && systemctl restart linemon
@@ -61,6 +62,9 @@ if systemctl is-enabled -q linemon-speedtest.timer 2>/dev/null; then
     echo "Speed tests: on, every 6 hours$([ -x /opt/linemon/ookla/speedtest ] || echo ' - but /opt/linemon/ookla/speedtest is missing')"
 else
     echo "Speed tests: off (optional, see 'Speed tests' in the README)"
+fi
+if systemctl is-enabled -q linemon-speedtest-page.path 2>/dev/null; then
+    echo "Speed-test button on the page: on (at most one test every 15 minutes)"
 fi
 hook=$(sed -n 's/^  hook: //p' <<< "$check")
 if [ "$hook" != off ]; then

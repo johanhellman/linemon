@@ -145,6 +145,43 @@ def speedtest_row(t):
     return out
 
 
+# The page's "Run a speed test now" button (optional, off by default). The page itself stays unprivileged: it
+# only leaves a request file in its own runtime directory, and linemon-speedtest-page.path (a systemd unit,
+# enabled by the user) starts the test. It is shown only when that unit is enabled.
+SPEEDTEST_REQUEST = '/run/linemon-web/speedtest-request'
+SPEEDTEST_BUTTON_UNIT = '/etc/systemd/system/paths.target.wants/linemon-speedtest-page.path'
+
+
+def speedtest_button(tests, now):
+    if not os.path.exists(SPEEDTEST_BUTTON_UNIT):
+        return None
+    last = analyze.speedtest_last_start(tests)
+    running = any(t['event'] == 'running' for t in tests)
+    next_at = last + dt.timedelta(seconds=analyze.SPEEDTEST_GAP_S) if last else None
+    return {'requested': os.path.exists(SPEEDTEST_REQUEST), 'running': running,
+            'next_allowed': iso(next_at) if next_at and next_at > now else None}
+
+
+def request_speedtest(data_dir):
+    """(HTTP status, fixed message) for a press of the button."""
+    now = dt.datetime.now().astimezone()
+    button = speedtest_button(analyze.load_speedtests(data_dir, now), now)
+    if button is None:
+        return 404, 'Speed tests from the page are not turned on.'
+    if button['requested'] or button['running']:
+        return 409, 'A speed test is already requested or running.'
+    if button['next_allowed']:
+        return 429, 'At most one test every 15 minutes from the page.'
+    try:
+        os.close(os.open(SPEEDTEST_REQUEST, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644))
+    except FileExistsError:
+        return 409, 'A speed test is already requested or running.'
+    except OSError:
+        traceback.print_exc()
+        return 503, 'The request could not be made; see journalctl -u linemon-web.'
+    return 202, 'Speed test requested: it starts within a few seconds, unless the line is down.'
+
+
 _sessions_memo = {}
 
 
@@ -224,6 +261,7 @@ def status(data_dir):
         'series': minute_series(data_dir, day_ago),
         'speedtests': [speedtest_row(t) for t in reversed(tests)][:30],
         'speedtest_latest': next((speedtest_row(t) for t in reversed(tests) if t['event'] == 'result'), None),
+        'speedtest_button': speedtest_button(tests, now),
         'events': recent,
     }
 
@@ -294,6 +332,9 @@ h1 { font-size:20px; margin:4px 0 2px } h2 { font-size:15px; margin:0 0 10px }
 table { width:100%; border-collapse:collapse } th, td { text-align:left; padding:5px 8px; border-bottom:1px solid var(--line) }
 th { color:var(--muted); font-weight:500; font-size:12px } td.num { text-align:right; font-variant-numeric:tabular-nums }
 td.nw { white-space:nowrap } td.lines { white-space:pre-line } tr.ongoing td { color:var(--bad); font-weight:600 }
+.tile.stale { color:var(--muted) } .tile a { color:inherit }
+button { font:inherit; padding:4px 12px; border-radius:6px; border:1px solid var(--line); background:var(--card); color:inherit; cursor:pointer }
+button:disabled { opacity:.5; cursor:default }
 .pill { display:inline-block; padding:1px 9px; border-radius:999px; font-size:12px; font-weight:600 }
 [hidden] { display:none !important }
 .scroll { max-height:420px; overflow:auto }
@@ -337,6 +378,8 @@ canvas { width:100%; height:150px; display:block }
   <div class="card" id="speed-card" hidden>
     <h2>Speed tests</h2>
     <p id="speed-latest"></p>
+    <p id="speed-run-row" hidden><button id="speed-run" type="button">Run a speed test now</button>
+      <span class="small muted" id="speed-run-msg"></span></p>
     <p class="small muted" style="margin:0 0 6px">Ookla speed tests over the monitor's cable, every 6 hours when the timer is
       on, plus any run by hand. Each loads the line for about 20 seconds: an outage that overlaps one is marked
       "during a speed test". No test is run while the line is already down.</p>
@@ -387,7 +430,8 @@ canvas { width:100%; height:150px; display:block }
         from when it was first seen until the next state was (about 30 s precise).</p>
       <p class="small muted">"Speed tests" (only if set up): an Ookla speed test over the monitor's cable, every 6 hours
         and by hand. It loads the line for about 20 seconds and is never started while the line is already down. An
-        outage that overlaps a test is marked "during a speed test" but still counted: the test may have caused it.</p>
+        outage that overlaps a test is marked "during a speed test" but still counted: the test may have caused it. If the
+        button is turned on, it starts at most one test every 15 minutes, counting the timer's.</p>
     </details>
   </div>
 
@@ -498,6 +542,25 @@ async function refresh() {
       : `${t.outages} outages · ${fmtDur(t.downtime_s)}`;
     tg.appendChild(el);
   });
+  const latest = d.speedtest_latest, lastTry = (d.speedtests || [])[0];
+  if (latest || lastTry) {
+    const el = document.createElement('div');
+    const ageH = latest ? (new Date(d.now) - new Date(latest.start)) / 3600000 : null;
+    const failed = lastTry && (lastTry.event === 'skipped' || lastTry.event === 'error');
+    const stale = !latest || ageH > 7 || failed;
+    el.className = 'tile' + (stale ? ' stale' : '');
+    el.innerHTML = '<b><i class="dot"></i><span></span></b><span class="small muted"></span>';
+    el.querySelector('.dot').style.background = stale ? css('--muted') : css('--ok');
+    el.querySelector('b span').textContent = 'Speed test';
+    const ago = ageH == null ? '' : ageH < 1 ? Math.round(ageH * 60) + ' min ago' : Math.round(ageH) + ' h ago';
+    const small = el.querySelector('.small');
+    small.textContent = (latest ? `${Math.round(latest.down_mbps)}↓ / ${Math.round(latest.up_mbps)}↑ Mbit/s · ${latest.ping_ms} ms · `
+      + `${latest.loss_pct == null ? 'loss n/a' : latest.loss_pct + ' % loss'} · ${ago}` : 'no result yet')
+      + (failed ? ' · last try ' + (lastTry.event === 'skipped' ? 'skipped: ' + lastTry.reason : lastTry.error) : '');
+    if (latest && latest.url) { const a = document.createElement('a'); a.href = latest.url; a.rel = 'noopener noreferrer';
+      a.target = '_blank'; a.textContent = ' ↗'; small.appendChild(a); }
+    tg.appendChild(el);
+  }
   document.getElementById('targets').replaceChildren(tg);
 
   const ob = document.createDocumentFragment();
@@ -526,8 +589,15 @@ async function refresh() {
   }
   document.getElementById('outages').replaceChildren(ob);
 
-  const sc = document.getElementById('speed-card'), tests = d.speedtests || [];
-  sc.hidden = !tests.length;
+  const sc = document.getElementById('speed-card'), tests = d.speedtests || [], btn = d.speedtest_button;
+  sc.hidden = !tests.length && !btn;
+  const runRow = document.getElementById('speed-run-row'), run = document.getElementById('speed-run');
+  runRow.hidden = !btn;
+  if (btn) {
+    run.disabled = btn.requested || btn.running || !!btn.next_allowed;
+    run.textContent = btn.running ? 'Running…' : btn.requested ? 'Starting…' : 'Run a speed test now';
+    if (btn.next_allowed) document.getElementById('speed-run-msg').textContent = 'Next possible at ' + fmtTime(btn.next_allowed) + ' (at most one every 15 minutes).';
+  }
   if (tests.length) {
     const ms = v => v == null ? '' : v + ' ms', mb = v => v == null ? '' : v + ' Mbit/s';
     const last = d.speedtest_latest;
@@ -536,7 +606,7 @@ async function refresh() {
       : 'No completed test yet.';
     const tb = document.createDocumentFragment();
     tests.forEach(x => {
-      const when = fmtTime(x.start) + (x.trigger === 'manual' ? ' (by hand)' : '');
+      const when = fmtTime(x.start) + (x.trigger === 'manual' ? ' (by hand)' : x.trigger === 'page' ? ' (from this page)' : '');
       let tr;
       if (x.event === 'result') {
         tr = row([when, mb(x.down_mbps), mb(x.up_mbps), ms(x.ping_ms), `${ms(x.loaded_down_ms)} / ${ms(x.loaded_up_ms)}`,
@@ -564,6 +634,15 @@ async function refresh() {
 
   drawChart(d.series);
 }
+document.getElementById('speed-run').addEventListener('click', async ev => {
+  ev.target.disabled = true;
+  const msg = document.getElementById('speed-run-msg');
+  try {
+    const r = await fetch('api/speedtest', {method: 'POST', headers: {'X-Linemon': 'speedtest'}});
+    msg.textContent = (await r.json()).message;
+  } catch (e) { msg.textContent = 'Cannot reach the monitor.'; }
+  refresh();
+});
 refresh(); setInterval(refresh, 10000); addEventListener('resize', refresh);
 </script>
 </body>
@@ -590,6 +669,18 @@ class Handler(BaseHTTPRequestHandler):
                           json.dumps({'error': 'status unavailable; see journalctl -u linemon-web'}).encode())
         else:
             self.send(404, 'text/plain', b'Not found')
+
+    def do_POST(self):
+        if self.path.split('?')[0] != '/api/speedtest':
+            return self.send(404, 'text/plain', b'Not found')
+        # Only the page's own script: another site can't add this header without a CORS preflight, which
+        # this server never answers, and a browser that sends Origin must be on this host.
+        origin = self.headers.get('Origin')
+        if self.headers.get('X-Linemon') != 'speedtest' or (origin and origin.split('//')[-1] != self.headers.get('Host')):
+            return self.send(403, 'application/json', json.dumps({'message': 'Not allowed.'}).encode())
+        code, message = request_speedtest(self.data_dir)
+        _cache['key'] = None  # the next /api/status shows the request
+        self.send(code, 'application/json', json.dumps({'message': message}).encode())
 
     def send(self, code, ctype, body):
         self.send_response(code)
