@@ -2710,7 +2710,21 @@ class SpeedTests(unittest.TestCase):
             f.write(f'minute,target,sent,lost,rtt_avg_ms,rtt_max_ms\n{(self.now - dt.timedelta(minutes=10)).isoformat()},link,60,0,,\n')
         self.run_test()
         self.assertEqual(self.lines()[-1]['reason'], 'monitor not reporting')
+        with open(os.path.join(self.tmp, 'minute.csv'), 'w') as f:  # fresh data, but the monitor stopped cleanly
+            f.write(f'minute,target,sent,lost,rtt_avg_ms,rtt_max_ms\n{self.now.replace(second=0).isoformat()},link,60,0,,\n')
+        self.events(f'{self.now.isoformat()},monitor,stop,,\n')
+        self.run_test()
+        self.assertEqual(self.lines()[-1]['reason'], 'monitor not reporting')
         self.assertFalse(os.path.exists(self.calls))
+
+    def test_a_half_written_last_line_is_ended_not_joined(self):
+        with open(os.path.join(self.tmp, analyze.SPEEDTESTS), 'w') as f:
+            f.write('{"time": "half a li')
+        self.assertEqual(self.run_test().returncode, 0)
+        tests = analyze.load_speedtests(self.tmp)
+        self.assertEqual([t['event'] for t in tests], ['result'])
+        with open(os.path.join(self.tmp, analyze.SPEEDTESTS)) as f:
+            self.assertTrue(f.read().startswith('{"time": "half a li\n'))  # kept, not deleted
 
     def test_a_failed_test_keeps_its_window_and_a_fixed_message(self):
         self.fake_tool('[error] Cannot open socket: 198.51.100.7 timeout', code=2)
@@ -2754,6 +2768,7 @@ class SpeedTests(unittest.TestCase):
             f.write(json.dumps({'time': t0, 'event': 'start', 'trigger': 'timer'}) + '\n')
             f.write(json.dumps(dict(self.st.figures(self.OOKLA), time=t1, event='result', start=t0, trigger='timer')) + '\n')
         d = web.status(self.tmp)
+        self.assertEqual(d['speedtest_latest']['down_mbps'], 940.8)
         self.assertEqual(d['internet']['total'], 1)
         self.assertTrue(d['internet']['outages'][0]['speedtest'])
         self.assertEqual(d['speedtests'][0]['down_mbps'], 940.8)

@@ -223,6 +223,7 @@ def status(data_dir):
         },
         'series': minute_series(data_dir, day_ago),
         'speedtests': [speedtest_row(t) for t in reversed(tests)][:30],
+        'speedtest_latest': next((speedtest_row(t) for t in reversed(tests) if t['event'] == 'result'), None),
         'events': recent,
     }
 
@@ -529,7 +530,7 @@ async function refresh() {
   sc.hidden = !tests.length;
   if (tests.length) {
     const ms = v => v == null ? '' : v + ' ms', mb = v => v == null ? '' : v + ' Mbit/s';
-    const last = tests.find(x => x.event === 'result');
+    const last = d.speedtest_latest;
     document.getElementById('speed-latest').textContent = last
       ? `Latest: ${mb(last.down_mbps)} down, ${mb(last.up_mbps)} up, ping ${ms(last.ping_ms)}, loss ${last.loss_pct == null ? 'not measured' : last.loss_pct + ' %'} (${fmtTime(last.start)})`
       : 'No completed test yet.';

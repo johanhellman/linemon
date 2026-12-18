@@ -39,11 +39,19 @@ def iso(t):
 
 
 def append(data_dir, record):
-    """Add one line to speedtests.jsonl and make sure it is on disk before going on."""
-    line = json.dumps(record, ensure_ascii=False, separators=(',', ':')) + '\n'
-    fd = os.open(os.path.join(data_dir, analyze.SPEEDTESTS), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    """Add one line to speedtests.jsonl and make sure it is on disk before going on.
+
+    A power cut can leave the last line half written: it is ended first (and kept, as the monitor
+    does with its CSV files), so the new line isn't glued on to it and lost with it.
+    """
+    data = (json.dumps(record, ensure_ascii=False, separators=(',', ':')) + '\n').encode()
+    fd = os.open(os.path.join(data_dir, analyze.SPEEDTESTS), os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o644)
     try:
-        os.write(fd, line.encode())
+        size = os.fstat(fd).st_size
+        if size and os.pread(fd, 1, size - 1) != b'\n':
+            data = b'\n' + data
+        while data:  # os.write may write less than asked without raising
+            data = data[os.write(fd, data):]
         os.fsync(fd)
     finally:
         os.close(fd)
@@ -53,6 +61,9 @@ def why_not(data_dir, t):
     """The reason not to test now, or None. A test during an outage would only measure the outage."""
     last = analyze.last_minute_end(data_dir)
     if not last or (t - last).total_seconds() > STALE_S:
+        return 'monitor not reporting'
+    runs = [r['event'] for r in analyze.load_events(data_dir) if r['target'] == 'monitor' and r['event'] in ('start', 'stop')]
+    if not runs or runs[-1] == 'stop':  # stopped cleanly: its last minutes are fresh, but nothing is watching now
         return 'monitor not reporting'
     outages, _ = analyze.load_outages(data_dir)
     down = lambda target: any(end is None for _, end, _ in outages.get(target, []))
