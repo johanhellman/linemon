@@ -134,5 +134,15 @@ Spike #10 (evidence report) and #15 (metrics) then use these definitions unchang
   relevant regulator's guidance, then update the comparison above.
 - **What counts as unhealthy?** Spike #7 may define periods when the monitor ran but was
   unhealthy (e.g. unsynchronised clock). Those should become unknown too.
-- **Does `trim.py` keep `minute.csv` and `events.csv` aligned?** Monitored time now
-  depends on `minute.csv`, so trimming must not leave events with no minutes.
+- **Does `trim.py` keep `minute.csv` and `events.csv` aligned?** Checked 2026-12-18 (#97)
+  on copies of seven weeks of real data, trimmed at a whole minute, mid-minute and in the
+  middle of an outage, then compared with `analyze.py` on the untrimmed copy. Mostly yes:
+  no kept event lacks its minute rows, and figures after the cut-off match. Two gaps:
+  - **An outage in progress at the cut-off is lost from there on.** Its `down` row is
+    deleted, so the kept `up` row has nothing to close. In the test, an outage that ran
+    past the cut-off for 1 h 33 min vanished from downtime and availability. trim.py should (#101)
+    write a `down` row at the cut-off for every target (and an `unhealthy` row) still down
+    at that moment.
+  - **A mid-minute cut-off drops that minute's row** while keeping its events, so up to 59 s
+    count as unknown rather than observed. Minor. trim.py could round the cut-off down to
+    the minute, or keep the cut-off minute's rows.

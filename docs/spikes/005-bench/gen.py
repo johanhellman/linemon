@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Spike #5 prototype (not product code): write a synthetic year of linemon data.
 
-  gen.py OUT_DIR [--days 365]
+  gen.py OUT_DIR [--days 365] [--outage-hours 150]
 
 Same files and formats as the monitor writes (events.csv, minute.csv,
 captures.jsonl). All addresses are documentation addresses; the data is random.
@@ -22,6 +22,8 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument('out')
     p.add_argument('--days', type=int, default=365)
+    p.add_argument('--outage-hours', type=float, default=150,
+                   help='mean hours between outages (a faulty line: about 3)')
     args = p.parse_args()
     os.makedirs(args.out, exist_ok=True)
     rnd = random.Random(5)
@@ -34,7 +36,7 @@ def main():
     outages = []   # (start, seconds, targets)
     t = start + dt.timedelta(hours=3)
     while t < end:
-        t += dt.timedelta(hours=rnd.expovariate(1 / 150))
+        t += dt.timedelta(hours=rnd.expovariate(1 / args.outage_hours))
         secs = max(4, int(rnd.lognormvariate(4.5, 1.6)))
         layer = rnd.choice([HOSTS, HOSTS + ['isp_hop1'], HOSTS + ['isp_hop1', 'gateway'], ['dns_1.1.1.1']])
         outages.append((t, secs, layer))
@@ -85,7 +87,7 @@ def main():
         while c < end:
             f.write(json.dumps({
                 'time': iso(c), 'reason': 'periodic', 'ok': True,
-                'summary': 'fibre O5 operational · signal OK · internet up', 'uptime_s': 1000000,
+                'summary': 'fibre O5 operational · signal OK · internet up', 'uptime_s': int((c - start).total_seconds()) + 1000000,
                 'details': {'gpon_state': 5, 'los': False, 'conn_status': 'Connected', 'ip': '192.0.2.50',
                             'conn_error': 'ERROR_NONE'}}) + '\n')
             c += dt.timedelta(seconds=300)

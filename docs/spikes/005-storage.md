@@ -13,8 +13,8 @@ Keep the CSV files. The slowness is not the format, it is that the page and the 
 re-scan files that only grow at the end. Reading just the tail of `minute.csv`, and
 parsing `captures.jsonl` once and searching it by time, took the page's work from 9.2 s to
 0.4 s on a year of data, with no format change and no migration. SQLite answered the
-queries faster still but costs more than it saves here. **The Pi 4 numbers and the
-power-cut test are still missing**, so the issue's "done when" is not met yet.
+queries faster still but costs more than it saves here. **Pi 4 numbers: added on
+2026-12-18 (see the end).** The power-cut test is still missing (#97).
 
 ## What we tried
 
@@ -129,10 +129,48 @@ Follow-up issues: #27, #28, #29, #30.
    writes per day. This closes the spike's "done when". If the page is still over 1 s on
    the Pi, revisit SQLite, or a daily summary file, with those numbers.
 
+## Pi 4 results (2026-12-18, #97)
+
+**Hardware: Raspberry Pi 4 Model B (4 GB), booting from a USB SSD, Python 3.13.5, SQLite
+3.46.1.** Code: linemon 0.1.0-30, which includes #27, #28 and #29. The synthetic years were
+written to `/tmp` (RAM), and everything ran at `nice 19` beside the live monitor, which kept
+running without trouble.
+
+`gen.py` gained two things on the way:
+
+- **The router's uptime now grows.** Before, every capture claimed the same uptime, so every
+  capture looked like a new internet session. That made the session list 105 000 entries
+  long, and it dominated the first run (page 1.5 s and analyzer 8.0 s, both artifacts).
+- **`--outage-hours`, the mean time between outages.** The default, 150 h, is a good line.
+  The line linemon was built on had about 3 h between outages in late 2026, which writes
+  ten times the events.
+
+| | Good line, a year (1 834 event rows) | Faulty line, a year (20 764 event rows) | Real faulty line, 7 weeks |
+|---|---|---|---|
+| `web.status()`, first call (parses captures) | 4.0 s | 9.3 s | 1.3 s |
+| `web.status()`, every 10 s after that | **0.11 s** | **5.1–5.4 s** | 0.54 s |
+| `analyze.py` | **1.0 s** | **6.9 s** | 2.6 s |
+| `gen.py` itself | 50 s | – | – |
+| SQLite import of a year's `minute.csv` | 135 s | – | – |
+| Rows of the last 24 h: CSV tail read / SQLite | 169 ms / 57 ms | – | – |
+
+**On a good line the targets are met** (page under 1 s, analyzer under 5 s). **On a faulty
+line they are not.** That matters most, because a faulty line is when linemon is used. The cause
+is not storage. A profile of the faulty year shows `analyze.during()` takes over 60 % of
+`status()`. It is called once per internet outage and scans every router and cable outage
+each time, so its cost grows with the square of the outage count. Reading `events.csv` twice
+per poll comes next. Both are fixed in code, not with SQLite: #102. The first call after a restart (4–9 s) is the captures parse, which happens once.
+
+**Disk writes:** 1.5 GB a day on the Pi's USB SSD, from all processes, measured over
+5 days of uptime and again over 34 minutes. That is far above the 23 MB a day estimated
+above for `minute.csv`. It can't be split by process without root (`/proc/<pid>/io`), and
+the journal is 98 MB. On an SSD it doesn't matter; on an SD card it would, so attribute it
+before recommending SD cards.
+
 ## Open questions
 
-- **Pi 4 speed.** Is `status()` under 1 s and the analyzer under 5 s on a year of data?
-  Answer: run `bench.py` and the patched paths on the Pi.
+- **Pi 4 speed.** Answered 2026-12-18 (above): yes on a good line, no on a faulty one,
+  because of `analyze.during()`, not storage.
 - **Does power loss behave?** Answer: the pull-the-plug procedure above.
 - **Do #12 and #13 need queries CSV can't serve cheaply?** If so, SQLite (or a derived
   summary file rebuilt from the CSVs) gets reconsidered with the tail-read numbers as the

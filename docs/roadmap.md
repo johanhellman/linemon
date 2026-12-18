@@ -53,7 +53,7 @@ Locate faults more precisely and measure line quality, including backup links an
 
 | Spike | Time-box | Depends on |
 |---|---|---|
-| [#12](https://github.com/johanhellman/linemon/issues/12) Show line quality, not only outages | 1 day | [#5](https://github.com/johanhellman/linemon/issues/5) |
+| ~~[#12](https://github.com/johanhellman/linemon/issues/12) Show line quality, not only outages~~ done 2026-12-18 ([findings](spikes/012-quality.md)): the per-minute data is enough; build the card, [#103](https://github.com/johanhellman/linemon/issues/103) | 1 day | [#5](https://github.com/johanhellman/linemon/issues/5) |
 | [#13](https://github.com/johanhellman/linemon/issues/13) Monitor a backup link alongside the main line | 1 day | [#4](https://github.com/johanhellman/linemon/issues/4), [#5](https://github.com/johanhellman/linemon/issues/5) |
 | [#82](https://github.com/johanhellman/linemon/issues/82) A second vantage point behind the home router | 2 days + 3 days running | [#13](https://github.com/johanhellman/linemon/issues/13) (soft) |
 
