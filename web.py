@@ -332,7 +332,7 @@ h1 { font-size:20px; margin:4px 0 2px } h2 { font-size:15px; margin:0 0 10px }
 table { width:100%; border-collapse:collapse } th, td { text-align:left; padding:5px 8px; border-bottom:1px solid var(--line) }
 th { color:var(--muted); font-weight:500; font-size:12px } td.num { text-align:right; font-variant-numeric:tabular-nums }
 td.nw { white-space:nowrap } td.lines { white-space:pre-line } tr.ongoing td { color:var(--bad); font-weight:600 }
-.tile.stale { color:var(--muted) } .tile a { color:inherit }
+a { color:var(--gw) } .tile.stale { color:var(--muted) } .tile a { color:inherit }
 button { font:inherit; padding:4px 12px; border-radius:6px; border:1px solid var(--line); background:var(--card); color:inherit; cursor:pointer }
 button:disabled { opacity:.5; cursor:default }
 .pill { display:inline-block; padding:1px 9px; border-radius:999px; font-size:12px; font-weight:600 }
