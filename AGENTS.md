@@ -76,6 +76,19 @@ default, and their absence is handled gracefully.
 - Keep [docs/roadmap.md](docs/roadmap.md) in step: link findings, and move items between
   phases or to *Parked* with the reason.
 
+## Issues
+
+The open issues are the to-do list: anything in them should be something someone may actually do.
+
+- A pull request names the issue it finishes (`Closes #n`) or advances (`Refs #n`). A spike's
+  issue closes when its findings note is merged.
+- Something noticed but not done in the same change (a bug, a follow-up, a check only the Pi can
+  answer) gets an issue, or a line in an existing one, so it isn't only in a commit message.
+- Checks that need the real Pi go into the one open "Checks on a real Pi" issue as checklist items,
+  not one issue each.
+- Once a month (with the homelab's weekly scan), look through the open issues: close what is done or
+  no longer wanted, with a comment saying why, and move roadmap items as above.
+
 ## Layout
 
 | Path | What |
