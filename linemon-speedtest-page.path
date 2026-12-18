@@ -1,0 +1,10 @@
+[Unit]
+Description=linemon speed test from the web page's button (optional extra; off until enabled)
+
+[Path]
+# linemon-web (unprivileged) creates this file when the button is pressed; this unit then starts the test.
+PathExists=/run/linemon-web/speedtest-request
+Unit=linemon-speedtest-page.service
+
+[Install]
+WantedBy=paths.target

@@ -51,7 +51,7 @@ not a quiet exception.
 | Monitor the path from the home to the ISP and the internet | Monitor devices, Wi-Fi or traffic on the home network |
 | Read the ISP router's own status, read-only | Change router settings, restart equipment or work around faults |
 | Light probes (pings, DNS lookups, TTL-limited pings); an optional speed test, off by default, whose window is marked | Load the line in any other way |
-| Serve a read-only status page on the local network | Expose itself to the internet or offer accounts and logins |
+| Serve a read-only status page on the local network (its one action: the optional, rate-limited speed-test button) | Expose itself to the internet or offer accounts and logins |
 | Send notifications the user configures | Phone home, collect telemetry or depend on a cloud service for the core |
 | Export data and reports for the user to share | Keep personal details (address, customer numbers) unless the user adds them |
 
@@ -136,7 +136,9 @@ git config core.hooksPath .githooks       # enable the commit message check
   documented in `docs/checks.md`.
 - **Probes stay on the wired interface** (`ping -I`, `SO_BINDTODEVICE`), so results
   can't be blamed on Wi-Fi.
-- **The web page is read-only** and runs as an unprivileged dynamic user. Never expose
+- **The web page is read-only** and runs as an unprivileged dynamic user. Its only write is the
+  optional speed-test button's request file in `/run/linemon-web`; a systemd path unit, not the page,
+  starts the test. Never expose
   router credentials or raw captures through it.
 - **Errors shown on the page are fixed, safe messages.** The page has no login, so
   anything that reaches it (`captures.jsonl` errors, API responses) must never contain

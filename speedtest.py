@@ -97,6 +97,11 @@ def figures(doc):
 
 def run(args):
     start = now()
+    if args.trigger == 'page':  # the page's button: anyone on the network can press it, so the limit is kept here too
+        last = analyze.speedtest_last_start(analyze.load_speedtests(args.data, start))
+        if last and (start - last).total_seconds() < analyze.SPEEDTEST_GAP_S:
+            print('Not run: the last test was less than 15 minutes ago')
+            return 0
     reason = why_not(args.data, start)
     if reason:
         append(args.data, {'time': iso(start), 'event': 'skipped', 'trigger': args.trigger, 'reason': reason})
@@ -137,7 +142,7 @@ def main():
     ap.add_argument('--server', type=int, help="Ookla server id (from 'speedtest -L'); default: Ookla picks one")
     ap.add_argument('--iface', default='eth0', help='wired interface the test must use (default eth0)')
     ap.add_argument('--tool', default=DEFAULT_TOOL, help=f'path to Ookla speedtest (default {DEFAULT_TOOL})')
-    ap.add_argument('--trigger', default='manual', choices=['manual', 'timer'], help=argparse.SUPPRESS)
+    ap.add_argument('--trigger', default='manual', choices=['manual', 'timer', 'page'], help=argparse.SUPPRESS)
     args = ap.parse_args()
     # One test at a time: a second one would measure the first.
     with open(os.path.join(args.data, '.speedtest.lock'), 'w') as lock:

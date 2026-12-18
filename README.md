@@ -231,7 +231,14 @@ sudo systemctl start linemon-speedtest                             # one test no
 ```
 
 A test run straight from the script (`sudo /opt/linemon/speedtest.py --server 12345`) is
-marked "by hand". Results go to `speedtests.jsonl`; the web page shows them, and the
+marked "by hand".
+
+**A button on the page** (optional too): `sudo systemctl enable --now linemon-speedtest-page.path`
+adds "Run a speed test now" to the page's speed-test card. Anyone who can open the page can press
+it, so it starts at most one test every 15 minutes (counting the timer's), never while the line is
+down, and only from the page itself. The page stays unprivileged: it only leaves a request in
+`/run/linemon-web`, and that systemd unit starts the test. To remove the button:
+`sudo systemctl disable --now linemon-speedtest-page.path`. Results go to `speedtests.jsonl`; the web page shows them, and the
 [report](#a-report-to-send-to-your-isp) lists the tests in its period. Only the figures, the
 server and Ookla's result link are kept, not the IP addresses in Ookla's reply. To stop:
 `sudo systemctl disable --now linemon-speedtest.timer`.
@@ -246,10 +253,10 @@ Open `http://<monitor-address>:8080`. It refreshes every 10 seconds and shows:
 - the status of each target
 - the internet outages, newest first, with where the path broke
 - the latest raw events, with the duration of each outage
-- speed tests, if they are set up ([Speed tests](#speed-tests-optional))
+- speed tests, if they are set up ([Speed tests](#speed-tests-optional)): the latest as a tile next to the targets (grey once it is over 7 hours old or the last try was skipped or failed), the history, and the optional "Run a speed test now" button
 
 There is no login: anyone who can reach port 8080 can see the page, but it can't change
-anything.
+anything. The one exception is the optional speed-test button, if it is turned on.
 
 The page also shows the **monitor's own health**: a banner when linemon can't trust its own
 measurements (a stalled thread, an unsteady clock, an under-voltage power supply, a full disk), a
