@@ -18,7 +18,7 @@ jobs:
           fetch-depth: 0  # the history and tags, for the notes
       - uses: actions/setup-python@v7
         with:
-          python-version: '3.11'
+          python-version: '3.13'
       - run: python -m unittest discover tests
       - name: Build the archive and publish the release
         env:

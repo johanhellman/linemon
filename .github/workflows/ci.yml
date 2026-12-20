@@ -9,7 +9,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python: ['3.11', '3.13']  # 3.11 is what Raspberry Pi OS Bookworm ships
+        python: ['3.13', '3.14']  # 3.13 is what Raspberry Pi OS trixie (Debian 13) ships
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
