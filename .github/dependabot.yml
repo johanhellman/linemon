@@ -1,5 +1,5 @@
 # Dependabot version updates for the workflows' actions (linemon itself has no third-party Python
-# dependencies). The Python versions in the workflows are set by hand: 3.11 matches Raspberry Pi OS Bookworm.
+# dependencies). The Python versions in the workflows are set by hand: 3.13 matches Raspberry Pi OS trixie (Debian 13).
 version: 2
 updates:
   - package-ecosystem: "github-actions"
