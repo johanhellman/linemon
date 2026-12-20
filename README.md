@@ -37,8 +37,9 @@ The exact checks are in **[docs/checks.md](docs/checks.md)**.
 ## Requirements
 
 - Linux with systemd. Tested on a Raspberry Pi 4 with Raspberry Pi OS (Debian 13 trixie).
-- Python 3.11 or later (tested in CI on 3.13, as shipped with Raspberry Pi OS trixie, and
-  3.14), and `ping` from iputils (both included in Raspberry Pi OS).
+- Python 3.13 or later (tested in CI on 3.13, as shipped with Raspberry Pi OS trixie, and
+  3.14), and `ping` from iputils (both included in Raspberry Pi OS). The minimum follows the
+  Python in Raspberry Pi OS: it moves to 3.14 once the OS is based on Debian 14.
 - A **wired** connection to the ISP router. The monitor only uses that port (`eth0` by
   default), even if Wi-Fi is also connected. Turning Wi-Fi off removes any doubt:
   `sudo nmcli radio wifi off`.

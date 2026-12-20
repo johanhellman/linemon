@@ -120,7 +120,7 @@ git config core.hooksPath .githooks       # enable the commit message check
 ## Rules
 
 - **Standard library only.** No pip dependencies: the target is a stock Raspberry Pi OS
-  (Debian 13 trixie, Python 3.13; keep the code working on 3.11) with `ping` from iputils. Don't add a `requirements.txt`.
+  (Debian 13 trixie, Python 3.13; 3.13 is the minimum, and moves to 3.14 with Debian 14) with `ping` from iputils. Don't add a `requirements.txt`.
 - **Commits follow Conventional Commits** (`type(scope): description`), checked by
   `.githooks/commit-msg` and CI. Scopes: `monitor`, `analyzer`, `web`, `install`, `trim`, `tools`,
   `zte_livebox` (or another router script), `docs`, `tests`. See `CONTRIBUTING.md`.
