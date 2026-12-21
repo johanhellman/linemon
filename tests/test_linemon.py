@@ -1,4 +1,5 @@
 """Tests for linemon. Run from the repository root: python3 -m unittest discover tests"""
+import csv
 import datetime as dt
 import hashlib
 import importlib.util
@@ -1737,7 +1738,8 @@ class HealthSignals(unittest.TestCase):
         self.step(n=3)                                                   # unreliable for a minute after
         self.assertEqual(self.health()['state'], 'unhealthy')
         self.assertEqual(self.step()['signals']['clock']['state'], 'ok')  # no new jump: the reference moved on
-        self.assertEqual(self.events()[0].split(',')[1:], ['monitor', 'unhealthy', '', 'clock'])
+        self.assertEqual([e.split(',')[1:] for e in self.events()][:2],
+                         [['monitor', 'clock', '', 'stepped by +3600 s'], ['monitor', 'unhealthy', '', 'clock']])
 
     def test_a_little_slew_is_not_a_step(self):
         self.step()
@@ -1745,7 +1747,8 @@ class HealthSignals(unittest.TestCase):
         self.assertEqual(self.step()['signals']['clock']['state'], 'ok')
 
     def test_ntp_not_synchronised(self):
-        self.ntp = 'no'
+        self.step()                                                                  # synchronised once since the start
+        self.ntp, self.mon.slow_at = 'no', None
         self.assertEqual(self.step()['signals']['clock']['state'], 'degraded')       # booting: not yet a problem
         self.step(n=38)                                                              # unsynchronised for 570 s
         self.assertEqual(self.health()['signals']['clock']['state'], 'degraded')
@@ -1756,6 +1759,15 @@ class HealthSignals(unittest.TestCase):
         self.ntp = ''                                                                # can't tell
         self.mon.slow_at = None
         self.assertEqual(self.step()['signals']['clock']['state'], 'degraded')
+
+    def test_not_synchronised_since_the_start_is_unhealthy_at_once(self):
+        # a Pi just after boot: its clock is the last saved time until NTP sets it (issue #109)
+        self.ntp = 'no'
+        h = self.step()
+        self.assertEqual((h['signals']['clock']['state'], h['signals']['clock']['value']),
+                         ('unhealthy', 'not synchronised since the start'))
+        self.ntp, self.mon.slow_at = 'yes', None
+        self.assertEqual(self.step()['signals']['clock']['state'], 'ok')
 
     def test_power(self):
         for raw, state, value in (('throttled=0x0', 'ok', 'ok'), ('throttled=0x1', 'unhealthy', 'under-voltage now'),
@@ -2783,6 +2795,170 @@ class HopProbeMethod(unittest.TestCase):
         self.mon.internet_down_at = self.mon.mono() - 10 * linemon.SETTLE
         self.mon.probe_once('1.1.1.1', lambda: (True, 5.0, '1.1.1.1'))
         self.assertFalse(self.mon.line_settled())
+
+
+class BootClock(unittest.TestCase):
+    """A Pi's clock after boot, and a monitor that starts before the network (issue #109)."""
+
+    def setUp(self):
+        import contextlib
+        import io
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.args = types.SimpleNamespace(iface='eth0', data=self.tmp, interval=1.0, threshold=3,
+                                          hook=None, hook_during=30, hook_interval=300, hook_timeout=30)
+        self.err = io.StringIO()
+        stderr = contextlib.redirect_stderr(self.err)
+        stderr.__enter__()
+        self.addCleanup(stderr.__exit__, None, None, None)
+        self.jump = 0.0
+
+    def monitor(self, gateway='192.168.1.1'):
+        original = linemon.default_gateway
+        linemon.default_gateway = lambda iface: gateway
+        try:
+            mon = linemon.Monitor(self.args)
+        finally:
+            linemon.default_gateway = original
+        self.addCleanup(lambda: [f.close() for f in (mon.events_f, mon.minute_f) if f])
+        mon.wall = lambda: time.time() + self.jump
+        return mon
+
+    def rows(self):
+        with open(os.path.join(self.tmp, 'events.csv'), newline='') as f:
+            return list(csv.reader(f))[1:]
+
+    def test_a_clock_step_splits_an_open_outage(self):
+        mon = self.monitor()
+        original = linemon.now                                                # the probes' timestamps follow the same clock
+        linemon.now = lambda: dt.datetime.fromtimestamp(mon.wall()).astimezone()
+        self.addCleanup(setattr, linemon, 'now', original)
+        for _ in range(3):
+            mon.probe_once('gateway', lambda: (False, None, None))
+        self.jump = 2640                                                      # NTP sets the clock 44 min forward
+        mon.probe_once('gateway', lambda: (False, None, None))
+        mon.probe_once('gateway', lambda: (True, 1.0, '192.168.1.1'))
+        rows = self.rows()
+        self.assertEqual([r[1:3] for r in rows], [['gateway', 'down'], ['monitor', 'clock'], ['gateway', 'up']])
+        self.assertEqual(rows[1][4], 'stepped by +2640 s')
+        self.assertLess(int(rows[2][3]), 5)                                   # restarted at the step, not 2640 s
+        self.assertGreaterEqual((analyze.parse_time(rows[2][0]) - analyze.parse_time(rows[0][0])).total_seconds(), 2640)
+        self.assertLessEqual(rows[1][0], rows[2][0])                          # the step is before the recovery in time too
+        self.assertIn('timestamps around it are unreliable', self.err.getvalue())
+
+    def test_the_step_is_written_once_before_any_later_row(self):
+        mon = self.monitor()
+        mon.clock_check()
+        self.jump = 600
+        mon.event(linemon.now(), 'link', 'down')
+        mon.event(linemon.now(), 'link', 'up', '1')
+        self.assertEqual([r[1:3] for r in self.rows()], [['monitor', 'clock'], ['link', 'down'], ['link', 'up']])
+
+    def test_no_gateway_yet_is_not_an_outage(self):
+        mon = self.monitor(gateway=None)                                       # started before DHCP
+        probes = mon.probes()
+        self.assertIsNone(probes['gateway']())
+        self.assertIsNone(probes['dns_gateway']())
+        for _ in range(5):
+            mon.probe_once('gateway', probes['gateway'])
+        self.assertEqual(self.rows(), [])
+        self.assertNotIn('gateway', mon.down)
+
+    def write_last_row(self, t):
+        with open(os.path.join(self.tmp, 'events.csv'), 'w') as f:
+            f.write(f'time,target,event,duration_s,detail\r\n{linemon.iso(t)},monitor,stop,,\r\n2026-1')
+
+    def test_last_row_time_skips_a_half_written_line(self):
+        t = linemon.now().replace(microsecond=0)
+        self.write_last_row(t)
+        self.assertEqual(linemon.last_row_time(os.path.join(self.tmp, 'events.csv')), t)
+        self.assertIsNone(linemon.last_row_time(os.path.join(self.tmp, 'missing.csv')))
+
+    def test_start_waits_for_ntp_when_the_clock_is_behind(self):
+        self.write_last_row(linemon.now() + dt.timedelta(minutes=44))
+        mon = self.monitor()
+        mon.start_poll = 0.01
+        answers = iter(['no', 'no', 'no', 'yes'])
+        mon.read_ntp = lambda: next(answers)
+        self.assertTrue(mon.wait_for_clock(limit=5))
+        self.assertIn('waiting up to 5 s for NTP', self.err.getvalue())
+
+    def test_start_waits_no_longer_than_the_limit(self):
+        self.write_last_row(linemon.now() + dt.timedelta(minutes=44))
+        mon = self.monitor()
+        mon.start_poll, mon.read_ntp = 0.01, lambda: 'no'
+        started = time.monotonic()
+        self.assertFalse(mon.wait_for_clock(limit=0.1))
+        self.assertLess(time.monotonic() - started, 2)
+
+    def test_start_does_not_wait_when_the_clock_is_ahead_or_synchronised(self):
+        self.write_last_row(linemon.now() - dt.timedelta(minutes=5))
+        mon = self.monitor()
+        mon.read_ntp = lambda: 'no'
+        self.assertFalse(mon.wait_for_clock(limit=5))
+        self.write_last_row(linemon.now() + dt.timedelta(minutes=44))
+        mon.read_ntp = lambda: 'yes'
+        self.assertFalse(mon.wait_for_clock(limit=5))
+        self.assertEqual(self.err.getvalue(), '')
+
+    def test_the_analyzer_splits_an_outage_at_the_step_and_the_gap_is_unknown(self):
+        T = dt.datetime(2026, 12, 14, 9, 0, tzinfo=dt.timezone(dt.timedelta(hours=1)))
+        at = lambda s: linemon.iso(T + dt.timedelta(seconds=s))
+        with open(os.path.join(self.tmp, 'events.csv'), 'w') as f:
+            f.write('time,target,event,duration_s,detail\r\n'
+                    f'{at(0)},monitor,start,,iface=eth0 gateway=192.168.1.1\r\n'
+                    f'{at(0)},monitor,unhealthy,,clock\r\n'
+                    f'{at(2)},gateway,down,,\r\n'
+                    f'{at(2650)},monitor,clock,,stepped by +2640 s\r\n'
+                    f'{at(2660)},gateway,up,10,192.168.1.1\r\n'
+                    f'{at(2760)},monitor,healthy,2760,\r\n')
+        outages, _ = analyze.load_outages(self.tmp)
+        t = lambda s: T + dt.timedelta(seconds=s)
+        self.assertEqual(outages['gateway'], [(t(2), t(10), True), (t(2650), t(2660), False)])
+        self.assertEqual(outages['unhealthy'], [(t(0), t(2760), False)])      # from the start until synchronised
+
+    def test_a_backward_step_does_not_cut_an_outage_already_over(self):
+        T = dt.datetime(2026, 12, 14, 9, 0, tzinfo=dt.timezone(dt.timedelta(hours=1)))
+        at = lambda s: linemon.iso(T + dt.timedelta(seconds=s))
+        with open(os.path.join(self.tmp, 'events.csv'), 'w') as f:
+            f.write('time,target,event,duration_s,detail\r\n'
+                    f'{at(0)},monitor,start,,iface=eth0 gateway=192.168.1.1\r\n'
+                    f'{at(10)},gateway,down,,\r\n'
+                    f'{at(40)},gateway,up,30,192.168.1.1\r\n'
+                    f'{at(30)},monitor,clock,,stepped by -70 s\r\n')
+        outages, _ = analyze.load_outages(self.tmp)
+        t = lambda s: T + dt.timedelta(seconds=s)
+        self.assertEqual(outages['gateway'], [(t(10), t(40), False)])
+
+    def test_the_page_leaves_the_skipped_time_out_of_a_duration(self):
+        import web
+        T = dt.datetime(2026, 12, 14, 9, 0, tzinfo=dt.timezone(dt.timedelta(hours=1)))
+        row = lambda s, target, event, d='', detail='': {'time': linemon.iso(T + dt.timedelta(seconds=s)), 'target': target,
+                                                         'event': event, 'duration_s': d, 'detail': detail}
+        events = [row(0, 'monitor', 'start'), row(2, 'gateway', 'down'), row(2, '1.1.1.1', 'down'),
+                  row(2650, 'monitor', 'clock', '', 'stepped by +2640 s'), row(2660, 'gateway', 'up', '10')]
+        rows = web.with_down_durations(events, T + dt.timedelta(seconds=2700))
+        self.assertEqual(rows[1]['duration_s'], '18')                         # 8 s before the step and 10 s after
+        self.assertEqual((rows[2]['duration_s'], rows[2].get('ongoing')), ('58', True))
+
+    def test_a_synchronised_start_is_remembered(self):
+        self.write_last_row(linemon.now() - dt.timedelta(minutes=5))
+        mon = self.monitor()
+        mon.read_ntp = lambda: 'yes'
+        mon.wait_for_clock(limit=5)
+        self.assertTrue(mon.synced_once)
+
+    def test_the_analyzer_counts_a_forward_step_as_unknown_when_healthy(self):
+        T = dt.datetime(2026, 12, 14, 9, 0, tzinfo=dt.timezone(dt.timedelta(hours=1)))
+        at = lambda s: linemon.iso(T + dt.timedelta(seconds=s))
+        with open(os.path.join(self.tmp, 'events.csv'), 'w') as f:
+            f.write('time,target,event,duration_s,detail\r\n'
+                    f'{at(0)},monitor,start,,iface=eth0 gateway=192.168.1.1\r\n'
+                    f'{at(100)},monitor,clock,,stepped by +30 s\r\n')
+        outages, _ = analyze.load_outages(self.tmp)
+        t = lambda s: T + dt.timedelta(seconds=s)
+        self.assertEqual(outages['unhealthy'], [(t(70), t(100), False)])
+
 
 if __name__ == '__main__':
     unittest.main()

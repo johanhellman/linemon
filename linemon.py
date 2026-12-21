@@ -63,6 +63,7 @@ MAX_PENDING_MINUTES = 100000  # about a week of per-minute rows kept in memory i
 TRACE_TARGET = '1.1.1.1'
 ECHO_CHECKS = 5  # pings a hop must answer, all of them, to be probed with ordinary pings
 SETTLE = 300  # seconds the internet hosts must all have been up before the hourly path check runs
+START_WAIT = 60  # seconds the start may wait for NTP when the clock is behind the last row (systemd allows 90)
 SO_BINDTODEVICE = getattr(socket, 'SO_BINDTODEVICE', 25)
 
 
@@ -94,6 +95,24 @@ def version(directory=os.path.dirname(os.path.abspath(__file__))):
 
 def iso(t):
     return t.isoformat(timespec='milliseconds')
+
+
+def last_row_time(path, tail=8192):
+    """The time of the last readable row in a CSV file whose first column is an ISO time, or None."""
+    try:
+        with open(path, 'rb') as f:
+            f.seek(max(0, f.seek(0, os.SEEK_END) - tail))
+            lines = f.read().decode('utf-8', 'replace').splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            t = dt.datetime.fromisoformat(line.split(',', 1)[0])
+        except ValueError:
+            continue
+        if t.tzinfo is not None:
+            return t
+    return None
 
 
 def sh(cmd, timeout=5):
@@ -219,6 +238,10 @@ class Health:
     def __init__(self):
         self.state, self.run, self.mark, self.since, self.reasons = 'healthy', 0, None, None, set()
 
+    def start_unhealthy(self, reasons, t):
+        """Unhealthy from t on, without waiting for a second bad sample: for what is known at the start."""
+        self.state, self.run, self.since, self.reasons = 'unhealthy', 0, t, set(reasons)
+
     def update(self, reasons, t):
         bad = bool(reasons)
         if self.state == 'healthy':
@@ -269,7 +292,11 @@ class Monitor:
         self.probe_error_times = []
         self.hook_failures = 0  # consecutive router captures that reported an error
         self.threads, self.hook_index = [], None
-        self.clock_ref, self.clock_bad_until, self.clock_note = None, 0.0, ''
+        # the clock: the wall/monotonic pair last seen, a count of steps seen (probe threads restart
+        # their open outages when it changes) and how long measurements stay unreliable after a step
+        self.step_ref, self.clock_epoch, self.clock_bad_until, self.clock_note = None, 0, 0.0, ''
+        self.synced_once = False  # NTP has said yes since the monitor started
+        self.start_poll = 2.0  # seconds between NTP checks while the start waits; shortened by tests
         self.slow_at, self.slow = None, {}  # readings that cost a process: refreshed once a minute
         self.unsynced_since = None
         os.makedirs(args.data, exist_ok=True)
@@ -307,9 +334,31 @@ class Monitor:
     def event(self, t, target, kind, duration='', detail=''):
         """Write a row to events.csv, flushed and fsynced. If that fails (disk full, I/O error) the
         row stays queued and is retried, so an outage isn't lost if the disk recovers."""
+        self.clock_check()  # a step since the last check is written first, before this row
         with self.lock:
             self.pending_events.append([iso(t), target, kind, duration, detail])
             self._write_events()
+
+    def clock_check(self):
+        """Notice a step of the wall clock against the monotonic one, from any thread (NTP setting a
+        Pi's clock after boot moves it minutes or hours). On a step, monitor,clock is written at once,
+        before any row stamped with the new time, so the analyzer can split an outage that spans it;
+        the probe threads restart the outages they have open (see probe_once). Returns the step."""
+        with self.lock:  # read both clocks under the lock, or a thread with older readings sees a false step
+            wall, mono = self.wall(), self.mono()
+            ref, self.step_ref = self.step_ref, (wall, mono)
+            if ref is None:
+                return 0.0
+            jump = (wall - ref[0]) - (mono - ref[1])
+            if abs(jump) <= self.limits['clock_step']:
+                return 0.0
+            self.clock_epoch += 1
+            self.clock_bad_until, self.clock_note = mono + 60, f'stepped by {jump:+.0f} s'
+            stamp = dt.datetime.fromtimestamp(wall).astimezone()
+            self.pending_events.append([iso(stamp), 'monitor', 'clock', '', self.clock_note])
+            self._write_events()
+        self.warn('clock', f'the clock {self.clock_note}: timestamps around it are unreliable')
+        return jump
 
     def retry_events(self):
         with self.lock:
@@ -507,10 +556,12 @@ class Monitor:
 
         targets = {
             'link': lambda: (carrier_up(iface), None, None),
-            'gateway': lambda: ping(self.gateway, iface) if self.gateway else (False, None, None),
+            # Until the router is known (the monitor can start before DHCP has given the Pi an address)
+            # there is nothing to probe: skipped, like an undiscovered hop, not counted as down.
+            'gateway': lambda: ping(self.gateway, iface) if self.gateway else None,
             'isp_hop1': hop('isp_hop1'),
             'isp_hop2': hop('isp_hop2'),
-            'dns_gateway': lambda: dns_probe(self.gateway, iface) if self.gateway else (False, None, None),
+            'dns_gateway': lambda: dns_probe(self.gateway, iface) if self.gateway else None,
             'dns_1.1.1.1': lambda: dns_probe('1.1.1.1', iface),
         }
         for host in INTERNET_HOSTS:
@@ -532,7 +583,14 @@ class Monitor:
 
     def probe_once(self, name, probe):
         st = self.target_state.setdefault(name, {'fails': 0, 'first_fail': None, 'down': False, 'last_ok': ''})
+        self.clock_check()
         t = now()
+        if st.get('epoch', 0) != self.clock_epoch:
+            # The clock stepped: a failure that began before it was stamped with the old time. The outage
+            # restarts now, so no duration spans the step (the analyzer splits it at monitor,clock).
+            st['epoch'] = self.clock_epoch
+            if st['first_fail'] is not None:
+                st['first_fail'] = t
         try:
             result = probe()
         except Exception:
@@ -568,6 +626,12 @@ class Monitor:
 
     def read_ntp(self):
         return sh(['timedatectl', 'show', '-p', 'NTPSynchronized', '--value']).strip()
+
+    def ntp_state(self):
+        """read_ntp(), remembering whether NTP has said yes since the start."""
+        ntp = self.read_ntp()
+        self.synced_once = self.synced_once or ntp == 'yes'
+        return ntp
 
     def read_throttled(self):
         return sh(['vcgencmd', 'get_throttled']).strip()
@@ -607,15 +671,10 @@ class Monitor:
                          else ('ok', 'ok', None))
 
         # the clock: a jump of the wall clock against the monotonic one, and NTP
-        if self.clock_ref is not None:
-            jump = (wall - self.clock_ref[0]) - (mono - self.clock_ref[1])
-            if abs(jump) > lim['clock_step']:
-                self.clock_bad_until, self.clock_note = mono + 60, f'stepped by {jump:+.0f} s'
-                self.warn('clock', f'the clock {self.clock_note}: timestamps around it are unreliable')
-        self.clock_ref = (wall, mono)
+        self.clock_check()
         if self.slow_at is None or mono - self.slow_at >= 60:
             self.slow_at = mono
-            self.slow = {'ntp': self.read_ntp(), 'throttled': self.read_throttled()}
+            self.slow = {'ntp': self.ntp_state(), 'throttled': self.read_throttled()}
             try:
                 self.slow['disk'] = self.read_disk()
             except OSError:
@@ -624,6 +683,10 @@ class Monitor:
         self.unsynced_since = (self.unsynced_since if self.unsynced_since is not None else mono) if ntp == 'no' else None
         if mono < self.clock_bad_until:
             sig['clock'] = ('unhealthy', f'{self.clock_note}', 'clock')
+        elif ntp == 'no' and not self.synced_once:
+            # After boot a Raspberry Pi's clock starts from the last saved time, which can be hours behind,
+            # until NTP sets it: nothing stamped before then can be placed in time.
+            sig['clock'] = ('unhealthy', 'not synchronised since the start', 'clock')
         elif self.unsynced_since is not None and mono - self.unsynced_since > lim['ntp_grace']:
             sig['clock'] = ('unhealthy', f'not synchronised for {(mono - self.unsynced_since) / 60:.0f} min', 'clock')
         elif ntp == 'no':
@@ -734,10 +797,40 @@ class Monitor:
             return time.monotonic()
         return last_path
 
+    def wait_for_clock(self, limit=START_WAIT):
+        """If the clock is behind the last row in events.csv and NTP hasn't synchronised it yet (a Pi
+        just after boot), wait up to `limit` seconds for NTP rather than write rows that go back in time.
+        Returns True if it waited and the clock was set."""
+        ntp = self.ntp_state()  # read first, so a synchronised start is remembered either way
+        last = last_row_time(os.path.join(self.args.data, 'events.csv'))
+        if ntp != 'no' or last is None or last <= now():
+            return False
+        self.warn('clock-start', f'the clock is behind the last row ({iso(last)}) and not synchronised: '
+                  f'waiting up to {limit} s for NTP')
+        deadline = time.monotonic() + limit
+        while not self.stop.is_set():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            self.stop.wait(min(self.start_poll, left))
+            if time.monotonic() >= deadline:  # no reading started after the limit (it can take 5 s)
+                break
+            if self.ntp_state() == 'yes':
+                return True
+        return False
+
     def run(self):
+        self.wait_for_clock()
         self.discover_hops()
         self.log_path()
-        self.event(now(), 'monitor', 'start', '', f'iface={self.iface} gateway={self.gateway} version={version()}')
+        self.clock_check()  # the reference for clock steps from here on
+        start = now()
+        self.event(start, 'monitor', 'start', '', f'iface={self.iface} gateway={self.gateway} version={version()}')
+        if self.ntp_state() == 'no':
+            # Unhealthy from the first row, so the analyzer counts the time until NTP sets the clock as
+            # unknown; collect_signals keeps it so until NTP has synchronised once.
+            self.health.start_unhealthy(['clock'], start)
+            self.event(start, 'monitor', 'unhealthy', '', 'clock')
         specs = [(self.run_target, (n, p)) for n, p in self.probes().items()] + [(self.maintenance, ())]
         if self.args.hook:
             specs.append((self.hook_loop, ()))
