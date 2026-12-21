@@ -120,21 +120,33 @@ def with_down_durations(events, now):
     mark the outage as ongoing if the target hasn't come back yet.
     """
     rows = [dict(r) for r in events]
-    open_down = {}
+    open_down, skipped = {}, {}  # skipped: seconds of forward clock steps inside the open outage
     for r in rows:
         if r['target'] == 'monitor':
             if r['event'] in ('start', 'stop'):
                 open_down.clear()  # outages open across a restart have no known end
+            elif r['event'] == 'clock' and analyze.clock_jump(r) > 0:
+                # the monitor restarted its open outages at the step, so the up row's duration is only
+                # the part after it: measure from the down row instead, less the time the step skipped
+                for target in open_down:
+                    skipped[target] = skipped.get(target, 0) + analyze.clock_jump(r)
             continue
         if r['event'] == 'down':
             open_down[r['target']] = r
+            skipped.pop(r['target'], None)
         elif r['event'] == 'up' and r['target'] in open_down:
-            open_down.pop(r['target'])['duration_s'] = r['duration_s']
+            down = open_down.pop(r['target'])
+            if r['target'] in skipped:
+                gone = analyze.parse_time(r['time']) - analyze.parse_time(down['time'])
+                down['duration_s'] = str(max(0, round(gone.total_seconds() - skipped.pop(r['target']))))
+            else:
+                down['duration_s'] = r['duration_s']
     last_start = max((i for i, r in enumerate(rows) if r['target'] == 'monitor' and r['event'] == 'start'), default=-1)
     for r in open_down.values():
         if rows.index(r) > last_start:  # still down in the current run
             r['ongoing'] = True
-            r['duration_s'] = str(round((now - analyze.parse_time(r['time'])).total_seconds()))
+            gone = (now - analyze.parse_time(r['time'])).total_seconds() - skipped.get(r['target'], 0)
+            r['duration_s'] = str(max(0, round(gone)))
     return rows
 
 

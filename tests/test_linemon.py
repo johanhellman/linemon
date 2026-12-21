@@ -2830,6 +2830,9 @@ class BootClock(unittest.TestCase):
 
     def test_a_clock_step_splits_an_open_outage(self):
         mon = self.monitor()
+        original = linemon.now                                                # the probes' timestamps follow the same clock
+        linemon.now = lambda: dt.datetime.fromtimestamp(mon.wall()).astimezone()
+        self.addCleanup(setattr, linemon, 'now', original)
         for _ in range(3):
             mon.probe_once('gateway', lambda: (False, None, None))
         self.jump = 2640                                                      # NTP sets the clock 44 min forward
@@ -2839,6 +2842,8 @@ class BootClock(unittest.TestCase):
         self.assertEqual([r[1:3] for r in rows], [['gateway', 'down'], ['monitor', 'clock'], ['gateway', 'up']])
         self.assertEqual(rows[1][4], 'stepped by +2640 s')
         self.assertLess(int(rows[2][3]), 5)                                   # restarted at the step, not 2640 s
+        self.assertGreaterEqual((analyze.parse_time(rows[2][0]) - analyze.parse_time(rows[0][0])).total_seconds(), 2640)
+        self.assertLessEqual(rows[1][0], rows[2][0])                          # the step is before the recovery in time too
         self.assertIn('timestamps around it are unreliable', self.err.getvalue())
 
     def test_the_step_is_written_once_before_any_later_row(self):
@@ -2911,6 +2916,37 @@ class BootClock(unittest.TestCase):
         t = lambda s: T + dt.timedelta(seconds=s)
         self.assertEqual(outages['gateway'], [(t(2), t(10), True), (t(2650), t(2660), False)])
         self.assertEqual(outages['unhealthy'], [(t(0), t(2760), False)])      # from the start until synchronised
+
+    def test_a_backward_step_does_not_cut_an_outage_already_over(self):
+        T = dt.datetime(2026, 12, 14, 9, 0, tzinfo=dt.timezone(dt.timedelta(hours=1)))
+        at = lambda s: linemon.iso(T + dt.timedelta(seconds=s))
+        with open(os.path.join(self.tmp, 'events.csv'), 'w') as f:
+            f.write('time,target,event,duration_s,detail\r\n'
+                    f'{at(0)},monitor,start,,iface=eth0 gateway=192.168.1.1\r\n'
+                    f'{at(10)},gateway,down,,\r\n'
+                    f'{at(40)},gateway,up,30,192.168.1.1\r\n'
+                    f'{at(30)},monitor,clock,,stepped by -70 s\r\n')
+        outages, _ = analyze.load_outages(self.tmp)
+        t = lambda s: T + dt.timedelta(seconds=s)
+        self.assertEqual(outages['gateway'], [(t(10), t(40), False)])
+
+    def test_the_page_leaves_the_skipped_time_out_of_a_duration(self):
+        import web
+        T = dt.datetime(2026, 12, 14, 9, 0, tzinfo=dt.timezone(dt.timedelta(hours=1)))
+        row = lambda s, target, event, d='', detail='': {'time': linemon.iso(T + dt.timedelta(seconds=s)), 'target': target,
+                                                         'event': event, 'duration_s': d, 'detail': detail}
+        events = [row(0, 'monitor', 'start'), row(2, 'gateway', 'down'), row(2, '1.1.1.1', 'down'),
+                  row(2650, 'monitor', 'clock', '', 'stepped by +2640 s'), row(2660, 'gateway', 'up', '10')]
+        rows = web.with_down_durations(events, T + dt.timedelta(seconds=2700))
+        self.assertEqual(rows[1]['duration_s'], '18')                         # 8 s before the step and 10 s after
+        self.assertEqual((rows[2]['duration_s'], rows[2].get('ongoing')), ('58', True))
+
+    def test_a_synchronised_start_is_remembered(self):
+        self.write_last_row(linemon.now() - dt.timedelta(minutes=5))
+        mon = self.monitor()
+        mon.read_ntp = lambda: 'yes'
+        mon.wait_for_clock(limit=5)
+        self.assertTrue(mon.synced_once)
 
     def test_the_analyzer_counts_a_forward_step_as_unknown_when_healthy(self):
         T = dt.datetime(2026, 12, 14, 9, 0, tzinfo=dt.timezone(dt.timedelta(hours=1)))

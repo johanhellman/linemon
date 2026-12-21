@@ -627,6 +627,12 @@ class Monitor:
     def read_ntp(self):
         return sh(['timedatectl', 'show', '-p', 'NTPSynchronized', '--value']).strip()
 
+    def ntp_state(self):
+        """read_ntp(), remembering whether NTP has said yes since the start."""
+        ntp = self.read_ntp()
+        self.synced_once = self.synced_once or ntp == 'yes'
+        return ntp
+
     def read_throttled(self):
         return sh(['vcgencmd', 'get_throttled']).strip()
 
@@ -668,13 +674,12 @@ class Monitor:
         self.clock_check()
         if self.slow_at is None or mono - self.slow_at >= 60:
             self.slow_at = mono
-            self.slow = {'ntp': self.read_ntp(), 'throttled': self.read_throttled()}
+            self.slow = {'ntp': self.ntp_state(), 'throttled': self.read_throttled()}
             try:
                 self.slow['disk'] = self.read_disk()
             except OSError:
                 self.slow['disk'] = None
         ntp = self.slow['ntp']
-        self.synced_once = self.synced_once or ntp == 'yes'
         self.unsynced_since = (self.unsynced_since if self.unsynced_since is not None else mono) if ntp == 'no' else None
         if mono < self.clock_bad_until:
             sig['clock'] = ('unhealthy', f'{self.clock_note}', 'clock')
@@ -796,15 +801,21 @@ class Monitor:
         """If the clock is behind the last row in events.csv and NTP hasn't synchronised it yet (a Pi
         just after boot), wait up to `limit` seconds for NTP rather than write rows that go back in time.
         Returns True if it waited and the clock was set."""
+        ntp = self.ntp_state()  # read first, so a synchronised start is remembered either way
         last = last_row_time(os.path.join(self.args.data, 'events.csv'))
-        if last is None or last <= now() or self.read_ntp() != 'no':
+        if ntp != 'no' or last is None or last <= now():
             return False
         self.warn('clock-start', f'the clock is behind the last row ({iso(last)}) and not synchronised: '
                   f'waiting up to {limit} s for NTP')
         deadline = time.monotonic() + limit
-        while time.monotonic() < deadline and not self.stop.is_set():
-            self.stop.wait(self.start_poll)
-            if self.read_ntp() == 'yes':
+        while not self.stop.is_set():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            self.stop.wait(min(self.start_poll, left))
+            if time.monotonic() >= deadline:  # no reading started after the limit (it can take 5 s)
+                break
+            if self.ntp_state() == 'yes':
                 return True
         return False
 
@@ -815,7 +826,7 @@ class Monitor:
         self.clock_check()  # the reference for clock steps from here on
         start = now()
         self.event(start, 'monitor', 'start', '', f'iface={self.iface} gateway={self.gateway} version={version()}')
-        if self.read_ntp() == 'no':
+        if self.ntp_state() == 'no':
             # Unhealthy from the first row, so the analyzer counts the time until NTP sets the clock as
             # unknown; collect_signals keeps it so until NTP has synchronised once.
             self.health.start_unhealthy(['clock'], start)
