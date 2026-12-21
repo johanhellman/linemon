@@ -29,7 +29,9 @@ ping -n -c 1 -W 1 -I eth0 <default gateway>
 ```
 
 The default gateway is read from `ip -4 route show default dev eth0` at start and every
-15 seconds. Up if the router answers within 1 second.
+15 seconds. Up if the router answers within 1 second. Until a default gateway is known (the
+monitor can start before DHCP has given the Pi an address) `gateway` and `dns_gateway` are not
+probed at all, like an undiscovered hop: not knowing the router yet is not a router outage.
 
 If the router answers but nothing beyond it does, the router and your cable are fine and
 the problem is between the router and the operator.
@@ -247,7 +249,7 @@ whether it can trust its own measurements. Each signal is *ok*, *degraded* (wort
 | `threads` | A probe thread or the maintenance thread has made no progress for `stall` seconds (30, or more if `interval` is large) | |
 | `probe_errors` | A probe raised an error on the Pi in the last minute (see [From probes to outages](#from-probes-to-outages)) | |
 | `writes` | Rows for `events.csv` or `minute.csv` are waiting because a write failed | |
-| `clock` | The wall clock jumped by more than `clock_step` seconds against the monotonic clock, for a minute after; or NTP says *not synchronised* for longer than `ntp_grace` seconds | NTP not synchronised yet, or its state can't be read |
+| `clock` | The wall clock jumped by more than `clock_step` seconds against the monotonic clock, for a minute after; NTP says *not synchronised* and hasn't said *synchronised* since the monitor started; or, after that, *not synchronised* for longer than `ntp_grace` seconds | NTP lost synchronisation within `ntp_grace`, or its state can't be read |
 | `power` | `vcgencmd get_throttled` reports under-voltage now | Throttled, frequency-capped or temperature-limited now. Under-voltage that *has occurred* since boot is shown but doesn't change the state. Not present off a Raspberry Pi. |
 | `disk` | Under `disk_critical` MB free where the data is written | Under `disk_warn` MB, or under 10 % of the disk |
 | `router_capture` | | The capture thread has stopped, or 3 captures in a row reported an error. Only with a capture hook. |
@@ -256,6 +258,19 @@ The monitor's own cable has its own check (`link`), so it isn't repeated here.
 
 **State.** The state turns *unhealthy* after 2 bad samples in a row (30 s) and back to *healthy*
 after 4 good ones in a row (60 s), so one odd sample can't flap it.
+
+**The clock after boot.** A Raspberry Pi has no hardware clock: after boot it starts from the last
+saved time, which can be minutes or hours behind, until NTP sets it. So:
+
+- If the clock is behind the last row of `events.csv` and NTP hasn't synchronised it, the monitor
+  waits up to 60 seconds for NTP before it starts, rather than write rows that go back in time.
+- If NTP still says *not synchronised* at the start, the monitor is *unhealthy* from its `start`
+  row on, without waiting for a second sample, until NTP has synchronised and 4 good samples
+  followed. The time before the clock was set is unknown in the analyzer.
+- When the clock steps by more than `clock_step` seconds, at any time, the monitor writes
+  `monitor,clock,,stepped by <seconds> s` before any row stamped with the new time, and restarts
+  the outages that are open, so no duration includes the jump. The analyzer splits an outage open
+  across the step there, and counts the time a forward step skipped as unknown.
 
 **What is recorded.** Changes to and from *unhealthy* are written to `events.csv` and fsynced like
 outages: `monitor,unhealthy,,,<reasons>` with the time of the first bad sample, and
@@ -430,9 +445,9 @@ time or target.
 |---|---|
 | `time` | For `down`: the first failed probe. For `up`: the first successful probe. Otherwise when it happened. |
 | `target` | `link`, `gateway`, `isp_hop1`, `isp_hop2`, `1.1.1.1`, `8.8.8.8`, `9.9.9.9`, `dns_gateway`, `dns_1.1.1.1`, or `monitor` |
-| `event` | `down` or `up` for targets. `start`, `stop`, `gateway` (router changed), `unhealthy` or `healthy` for `monitor`. |
+| `event` | `down` or `up` for targets. `start`, `stop`, `gateway` (router changed), `unhealthy`, `healthy` or `clock` (the clock stepped) for `monitor`. |
 | `duration_s` | On `up` rows: seconds since the first failed probe |
-| `detail` | On `down`: the last address that answered. On `up`: the address that answered. On `monitor` rows: the interface and router, and on `start` (since 0.1.0) the linemon version that started, e.g. `iface=eth0 gateway=192.0.2.1 version=0.1.0-3-gabc1234`; for `unhealthy` the reasons ([health](#the-monitors-own-health)). |
+| `detail` | On `down`: the last address that answered. On `up`: the address that answered. On `monitor` rows: the interface and router, and on `start` (since 0.1.0) the linemon version that started, e.g. `iface=eth0 gateway=192.0.2.1 version=0.1.0-3-gabc1234`; for `unhealthy` the reasons ([health](#the-monitors-own-health)); for `clock` the step, e.g. `stepped by +2640 s`. |
 
 ### `minute.csv`
 

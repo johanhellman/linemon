@@ -489,6 +489,20 @@ def load_outages(data_dir, include_all=False):
                     outages['unhealthy'].append((open_down.pop('unhealthy'), t, False))
                 last_seen = t
                 continue
+            if kind == 'clock':
+                # The clock stepped (NTP setting a Pi's clock after boot): rows before this were stamped
+                # with the old time. An outage open across the step is split there, so it isn't stretched
+                # by the jump, and the time skipped by a forward step is unknown.
+                found = re.search(r'stepped by ([+-]?\d+) s', r['detail'] or '')
+                jump = int(found.group(1)) if found else 0
+                before = t - dt.timedelta(seconds=jump) if jump > 0 else (last_seen or t)
+                for tgt in [k for k in open_down if k != 'unhealthy']:
+                    outages[tgt].append((open_down[tgt], max(open_down[tgt], before), True))
+                    open_down[tgt] = t
+                if jump > 0 and 'unhealthy' not in open_down:
+                    outages['unhealthy'].append((before, t, False))
+                last_seen = t
+                continue
             if kind not in ('start', 'stop'):
                 last_seen = t
                 continue
