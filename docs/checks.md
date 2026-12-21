@@ -53,6 +53,10 @@ hop or two, so `isp_hop1` may be 3 or 4 hops out. The chosen TTLs and router add
 are written to `path.log`. If discovery fails (for example during an outage), the
 previous path is kept; if there is none yet, discovery is retried every 15 seconds and
 these two targets are not probed until it succeeds.
+The hourly check waits until every internet host is up and none has failed a probe for 5
+minutes, and throws its result away if one fails while it runs. On a flapping line the nearest hops can stay
+silent for a moment while farther ones answer, and an unguarded check would then move
+`isp_hop1` and `isp_hop2` further out until the next hour.
 
 **How each hop is probed.** Routers differ in what they answer reliably. Some throttle
 the "Time to live exceeded" replies but answer ordinary pings every time; others never
