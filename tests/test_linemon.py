@@ -2766,6 +2766,24 @@ class HopProbeMethod(unittest.TestCase):
             self.mon.probe_once('1.1.1.1', lambda: (False, None, None))
         self.assertFalse(self.mon.line_settled())
 
+    def test_one_failed_probe_restarts_the_settle_time(self):
+        self.mon.probe_once('8.8.8.8', lambda: (False, None, None))  # below the threshold
+        self.assertFalse(self.mon.line_settled())
+
+    def test_a_host_still_down_is_never_settled(self):
+        self.mon.down['9.9.9.9'] = True
+        self.mon.internet_down_at = self.mon.mono() - 10 * linemon.SETTLE  # slow probing, old failure
+        self.assertFalse(self.mon.line_settled())
+        self.mon.down['9.9.9.9'] = False
+        self.assertTrue(self.mon.line_settled())
+
+    def test_recovery_restarts_the_settle_time(self):
+        for _ in range(self.mon.args.threshold):
+            self.mon.probe_once('1.1.1.1', lambda: (False, None, None))
+        self.mon.internet_down_at = self.mon.mono() - 10 * linemon.SETTLE
+        self.mon.probe_once('1.1.1.1', lambda: (True, 5.0, '1.1.1.1'))
+        self.assertFalse(self.mon.line_settled())
+
 if __name__ == '__main__':
     unittest.main()
 

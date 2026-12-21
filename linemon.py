@@ -437,7 +437,9 @@ class Monitor:
             last_run = time.monotonic()
 
     def line_settled(self):
-        """True when no internet host has been down for SETTLE seconds."""
+        """True when every internet host is up and none has failed a probe for SETTLE seconds."""
+        if any(self.down.get(h) for h in INTERNET_HOSTS):
+            return False
         return self.mono() - self.internet_down_at >= SETTLE
 
     def discover_hops(self, settled_only=False):
@@ -455,9 +457,9 @@ class Monitor:
         pings), while others never answer pings. A hop that answers every one of
         ECHO_CHECKS pings is probed with ordinary pings; otherwise with TTL-limited ones.
         """
+        started = self.mono()  # before the check: a failure from here on discards the result
         if settled_only and not self.line_settled():
             return False
-        started = self.mono()
         found = []
         for ttl in range(2, 9):
             responder = None
@@ -473,11 +475,12 @@ class Monitor:
                 found.append((ttl, responder, 'echo' if answers == ECHO_CHECKS else 'ttl'))
             if len(found) == 2:
                 break
-        if settled_only and self.internet_down_at >= started:
-            return False
-        if found:  # keep the previous path if discovery ran during an outage
-            self.hops = {f'isp_hop{i + 1}': hop for i, hop in enumerate(found)}
-            return True
+        with self.lock:  # the check and the swap, atomic with probe_once's marker
+            if settled_only and self.internet_down_at >= started:
+                return False
+            if found:  # keep the previous path if discovery ran during an outage
+                self.hops = {f'isp_hop{i + 1}': hop for i, hop in enumerate(found)}
+                return True
         return False
 
     def log_path(self):
@@ -543,6 +546,11 @@ class Monitor:
             return
         ok, rtt, who = result
         self.record(t, name, ok, rtt)
+        if name in INTERNET_HOSTS and (not ok or st['down']):
+            # Every failed probe of an internet host, and its recovery, restarts the settle time.
+            # Published before the event write below, which can block on fsync.
+            with self.lock:
+                self.internet_down_at = self.mono()
         if ok:
             if st['down']:
                 self.event(t, name, 'up', f'{(t - st["first_fail"]).total_seconds():.0f}', who or '')
@@ -555,8 +563,6 @@ class Monitor:
                 st['down'] = True
                 self.event(st['first_fail'], name, 'down', '', st['last_ok'])
         self.down[name] = st['down']
-        if st['down'] and name in INTERNET_HOSTS:
-            self.internet_down_at = self.mono()
 
     # ---- health ---------------------------------------------------------------------------------
 
