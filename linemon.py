@@ -62,6 +62,7 @@ HEALTH_FILE = 'health.json'
 MAX_PENDING_MINUTES = 100000  # about a week of per-minute rows kept in memory if minute.csv can't be written
 TRACE_TARGET = '1.1.1.1'
 ECHO_CHECKS = 5  # pings a hop must answer, all of them, to be probed with ordinary pings
+SETTLE = 300  # seconds the internet hosts must all have been up before the hourly path check runs
 SO_BINDTODEVICE = getattr(socket, 'SO_BINDTODEVICE', 25)
 
 
@@ -252,6 +253,7 @@ class Monitor:
         self.hops = {}  # 'isp_hop1' -> (ttl, responder, 'echo' or 'ttl')
         self.stats = {}  # (minute, target) -> [sent, lost, rtt_sum, rtt_n, rtt_max]
         self.down = {}  # target -> currently declared down
+        self.internet_down_at = float('-inf')  # monotonic time an internet host was last seen down
         self.target_state = {}  # target -> consecutive failures, first failure, down?, last responder
         self.probe_errors = {}  # target -> probes that raised an error on this machine
         self.pending_events = []   # rows that couldn't be written yet: kept and retried, never dropped
@@ -434,8 +436,18 @@ class Monitor:
                 self.warn('hook', f'router capture failed unexpectedly:\n{traceback.format_exc()}')
             last_run = time.monotonic()
 
-    def discover_hops(self):
+    def line_settled(self):
+        """True when no internet host has been down for SETTLE seconds."""
+        return self.mono() - self.internet_down_at >= SETTLE
+
+    def discover_hops(self, settled_only=False):
         """Find the first two routers beyond the gateway, and how to probe each one.
+
+        With settled_only (the hourly check, when a path is already known), discovery only runs
+        while the line is settled, and its result is thrown away if an internet host went down
+        while it ran. During a flapping line the nearest hops can stay silent for a moment while
+        farther ones answer; seen 21/12/2026, when such a run replaced both hops with routers two
+        hops further out for an hour.
 
         Routers differ in what they answer reliably: some throttle the "time exceeded"
         replies that TTL-limited probes rely on, but answer ordinary pings every time
@@ -443,6 +455,9 @@ class Monitor:
         pings), while others never answer pings. A hop that answers every one of
         ECHO_CHECKS pings is probed with ordinary pings; otherwise with TTL-limited ones.
         """
+        if settled_only and not self.line_settled():
+            return False
+        started = self.mono()
         found = []
         for ttl in range(2, 9):
             responder = None
@@ -458,6 +473,8 @@ class Monitor:
                 found.append((ttl, responder, 'echo' if answers == ECHO_CHECKS else 'ttl'))
             if len(found) == 2:
                 break
+        if settled_only and self.internet_down_at >= started:
+            return False
         if found:  # keep the previous path if discovery ran during an outage
             self.hops = {f'isp_hop{i + 1}': hop for i, hop in enumerate(found)}
             return True
@@ -538,6 +555,8 @@ class Monitor:
                 st['down'] = True
                 self.event(st['first_fail'], name, 'down', '', st['last_ok'])
         self.down[name] = st['down']
+        if st['down'] and name in INTERNET_HOSTS:
+            self.internet_down_at = self.mono()
 
     # ---- health ---------------------------------------------------------------------------------
 
@@ -703,8 +722,8 @@ class Monitor:
             if self.discover_hops():  # retried every 15 s until the path is known
                 self.log_path()
                 return time.monotonic()
-        elif time.monotonic() - last_path >= 3600:
-            self.discover_hops()
+        elif time.monotonic() - last_path >= 3600 and self.line_settled():
+            self.discover_hops(settled_only=True)
             self.log_path()
             return time.monotonic()
         return last_path

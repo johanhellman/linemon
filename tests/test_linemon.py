@@ -2709,6 +2709,63 @@ class HopProbeMethod(unittest.TestCase):
         self.assertIn('isp_hop1=ttl2:198.51.100.2/echo', line)
         self.assertIn('isp_hop2=ttl3:10.0.0.73/ttl', line)
 
+    def flapping_ping(self):
+        """The nearest hops stay silent, farther ones answer (21/12/2026, a flapping line)."""
+        far = {4: '203.0.113.18', 5: '203.0.113.181'}
+
+        def fake_ping(host, iface, ttl=None, timeout=1):
+            if ttl:
+                return (True, None, far[ttl]) if ttl in far else (False, None, None)
+            return True, 7.0, host
+        return fake_ping
+
+    def known_path(self):
+        self.mon.discover_hops()
+        return dict(self.mon.hops)
+
+    def test_hourly_check_skips_while_the_line_is_unsettled(self):
+        before = self.known_path()
+        self.patch('ping', self.flapping_ping())
+        self.mon.internet_down_at = self.mon.mono() - 10          # a cut ended 10 s ago
+        self.assertFalse(self.mon.discover_hops(settled_only=True))
+        self.assertEqual(self.mon.hops, before)
+
+    def test_hourly_check_discards_a_result_if_a_cut_starts_meanwhile(self):
+        before = self.known_path()
+        flapping = self.flapping_ping()
+
+        def ping_then_cut(host, iface, ttl=None, timeout=1):
+            self.mon.internet_down_at = self.mon.mono()           # a host goes down mid-discovery
+            return flapping(host, iface, ttl, timeout)
+        self.patch('ping', ping_then_cut)
+        self.assertFalse(self.mon.discover_hops(settled_only=True))
+        self.assertEqual(self.mon.hops, before)
+
+    def test_hourly_check_runs_on_a_settled_line(self):
+        self.known_path()
+        self.patch('ping', self.flapping_ping())                 # a real route change
+        self.assertTrue(self.mon.discover_hops(settled_only=True))
+        self.assertEqual(self.mon.hops['isp_hop1'], (4, '203.0.113.18', 'echo'))
+
+    def test_maintain_waits_for_the_line_to_settle(self):
+        self.known_path()
+        runs = []
+        self.mon.discover_hops = lambda settled_only=False: runs.append(settled_only) or True
+        self.mon.log_path = lambda: None
+        self.mon.retry_events = self.mon.flush_minutes = lambda: None
+        old = time.monotonic() - 4000
+        self.mon.internet_down_at = self.mon.mono()
+        self.assertEqual(self.mon.maintain(old), old)            # unsettled: not run, retried next cycle
+        self.mon.internet_down_at = self.mon.mono() - linemon.SETTLE
+        self.assertGreater(self.mon.maintain(old), old)
+        self.assertEqual(runs, [True])
+
+    def test_an_internet_host_going_down_marks_the_line_unsettled(self):
+        self.assertTrue(self.mon.line_settled())
+        for _ in range(self.mon.args.threshold):
+            self.mon.probe_once('1.1.1.1', lambda: (False, None, None))
+        self.assertFalse(self.mon.line_settled())
+
 if __name__ == '__main__':
     unittest.main()
 
