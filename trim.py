@@ -33,6 +33,8 @@ import subprocess
 import sys
 import tarfile
 
+import analyze
+
 
 def parse_time(s):
     t = dt.datetime.fromisoformat(s)
@@ -40,14 +42,16 @@ def parse_time(s):
 
 
 def open_at(path, cutoff):
-    """Rows (as lists) that open again, at the cut-off, what was still open just before it.
+    """What to write at the cut-off: (rows that open again what was still open, the router then).
 
     Replays the events before the cut-off the way the analyzer reads them: a 'down' opens an
     outage for its target and its 'up' closes it, 'unhealthy' ... 'healthy' is tracked the same
-    way, and a monitor start or stop, or a move to another router, ends everything open.
+    way, a monitor start or stop ends everything open, and a forward clock step starts open
+    outages again at the step. An outage that began behind an earlier router is noted as such,
+    since the analyzer leaves it out unless asked for all data.
     """
     if not os.path.exists(path):
-        return []
+        return [], None
     with open(path, newline='') as f:
         rows = []
         for r in csv.DictReader(f):
@@ -58,12 +62,12 @@ def open_at(path, cutoff):
             if t < cutoff:
                 rows.append((t, r))
     rows.sort(key=lambda tr: tr[0])
-    opened, gateway = {}, None
+    opened, gateway, moved = {}, None, None
     for t, r in rows:
         target, kind, detail = r.get('target'), r.get('event'), r.get('detail') or ''
         if target == 'monitor':
             if kind == 'unhealthy':
-                opened['unhealthy'] = (t, r)
+                opened['unhealthy'] = (analyze.trimmed_start(r) or t, r)
             elif kind == 'healthy':
                 opened.pop('unhealthy', None)
             elif kind in ('start', 'stop'):
@@ -75,20 +79,25 @@ def open_at(path, cutoff):
                 new = detail.rpartition(' -> ')[2]
                 if new != 'None':
                     if gateway not in (None, new):
-                        opened.clear()  # measured behind another router from here on
+                        moved = t
                     gateway = new
+            elif kind == 'clock' and analyze.clock_jump(r) > 0:
+                for key in [k for k in opened if k != 'unhealthy']:
+                    opened[key] = (t, opened[key][1])
         elif kind == 'down':
-            opened[target] = (t, r)
+            opened[target] = (analyze.trimmed_start(r) or t, r)
         elif kind == 'up':
             opened.pop(target, None)
     at = cutoff.isoformat(timespec='milliseconds')
     rows = []
     for key, (t, r) in opened.items():
-        note = f'began {t.isoformat(timespec="seconds")} before the trim'
-        detail = r.get('detail') or ''
+        note = f'began {t.isoformat()} before the trim'
+        if moved and t < moved:
+            note += ', behind the previous router'
+        detail = analyze.TRIM_NOTE.sub('', r.get('detail') or '')
         target, kind = ('monitor', 'unhealthy') if key == 'unhealthy' else (key, 'down')
         rows.append([at, target, kind, '', f'{detail}; {note}' if detail else note])
-    return rows
+    return rows, gateway
 
 
 def rewrite(path, keep_lines):
@@ -182,11 +191,12 @@ def main():
                   '  or choose another disk next time with --backup-dir.')
 
     print(f'Deleting data from before {cutoff:%Y-%m-%d %H:%M:%S %z}')
+    reopened, gateway = open_at(os.path.join(data, 'events.csv'), cutoff)
     marker = [cutoff.isoformat(timespec='milliseconds'), 'monitor', 'start', '',
-              f'data before {cutoff:%Y-%m-%d %H:%M} was deleted with trim.py']
-    reopened = open_at(os.path.join(data, 'events.csv'), cutoff)
+              f'data before {cutoff:%Y-%m-%d %H:%M} was deleted with trim.py'
+              + (f' gateway={gateway}' if gateway else '')]  # so a later move to another router is still seen
     results = {
-        'events.csv': trim_csv(os.path.join(data, 'events.csv'), 'time', cutoff, first_rows=[marker] + reopened),
+        'events.csv': trim_csv(os.path.join(data, 'events.csv'), 'time', cutoff, first_rows=[marker, *reopened]),
         'minute.csv': trim_csv(os.path.join(data, 'minute.csv'), 'minute', cutoff),
         'captures.jsonl': trim_lines(os.path.join(data, 'captures.jsonl'), cutoff,
                                      lambda line: parse_time(json.loads(line)['time'])),

@@ -2677,19 +2677,83 @@ class Trim(unittest.TestCase):
         self.assertIn('clock; began 2026-10-01T17:55:00+02:00 before the trim',
                       [r['detail'] for r in reopened if r['event'] == 'unhealthy'])
 
-    def test_a_restart_or_a_router_move_before_the_cut_off_ends_what_was_open(self):
+    HOSTS = ('1.1.1.1', '8.8.8.8', '9.9.9.9')
+
+    def internet(self, kind, at):
+        return ''.join(f'2026-10-01T{at}+02:00,{h},{kind},,\n' for h in self.HOSTS)
+
+    def assert_same_figures(self, whole, trimmed, lo, hi):
+        lo, hi = (dt.datetime.fromisoformat(f'2026-10-01T{x}+02:00') for x in (lo, hi))
+        for include_all in (False, True):
+            self.assertEqual(analyze.availability(whole, lo, hi, now=hi, include_all=include_all),
+                             analyze.availability(trimmed, lo, hi, now=hi, include_all=include_all),
+                             f'include_all={include_all}')
+
+    def reopened(self, data):
+        with open(os.path.join(data, 'events.csv')) as f:
+            return [r for r in csv.DictReader(f) if 'before the trim' in r['detail']]
+
+    def test_a_restart_before_the_cut_off_ends_what_was_open(self):
         events = ('2026-10-01T17:00:00.000+02:00,monitor,start,,iface=eth0 gateway=192.168.1.1\n'
-                  '2026-10-01T17:10:00.000+02:00,1.1.1.1,down,,\n'
-                  '2026-10-01T17:20:00.000+02:00,monitor,stop,,\n'
+                  + self.internet('down', '17:10:00.000')
+                  + '2026-10-01T17:20:00.000+02:00,monitor,stop,,\n'
                   '2026-10-01T17:21:00.000+02:00,monitor,start,,iface=eth0 gateway=192.168.1.1\n'
-                  '2026-10-01T17:30:00.000+02:00,8.8.8.8,down,,\n'
-                  '2026-10-01T17:40:00.000+02:00,monitor,gateway,,192.168.1.1 -> 10.0.0.1\n'
-                  '2026-10-01T17:45:00.000+02:00,9.9.9.9,down,,\n')
-        _, trimmed, _ = self.trim_copy(events, self.minutes('2026-10-01T17:00:00+02:00', 70),
-                                       '2026-10-01T18:00:00+02:00')
+                  + self.internet('up', '18:20:00.000'))
+        whole, trimmed, _ = self.trim_copy(events, self.minutes('2026-10-01T17:00:00+02:00', 90),
+                                           '2026-10-01T18:00:00+02:00')
+        self.assertEqual(self.reopened(trimmed), [])
+        self.assert_same_figures(whole, trimmed, '18:00:00', '18:30:00')
+
+    def test_an_outage_from_before_a_router_move_counts_only_with_all_data(self):
+        events = ('2026-10-01T17:00:00.000+02:00,monitor,start,,iface=eth0 gateway=192.168.1.1\n'
+                  + self.internet('down', '17:30:00.000')
+                  + '2026-10-01T17:40:00.000+02:00,monitor,gateway,,192.168.1.1 -> 10.0.0.1\n'
+                  + self.internet('up', '18:20:00.000'))
+        whole, trimmed, _ = self.trim_copy(events, self.minutes('2026-10-01T17:00:00+02:00', 90),
+                                           '2026-10-01T18:00:00+02:00')
+        self.assertTrue(all(r['detail'].endswith('behind the previous router') for r in self.reopened(trimmed)))
+        self.assert_same_figures(whole, trimmed, '18:00:00', '18:30:00')
+        hi = dt.datetime.fromisoformat('2026-10-01T18:30:00+02:00')
+        lo = dt.datetime.fromisoformat('2026-10-01T18:00:00+02:00')
+        self.assertEqual(analyze.availability(trimmed, lo, hi, now=hi, include_all=True)['downtime_s'], 1200)
+
+    def test_a_router_move_after_the_cut_off_is_still_seen(self):
+        events = ('2026-10-01T17:00:00.000+02:00,monitor,start,,iface=eth0 gateway=192.168.1.1\n'
+                  + self.internet('down', '17:50:00.000')
+                  + '2026-10-01T18:10:00.000+02:00,monitor,gateway,,192.168.1.1 -> 10.0.0.1\n'
+                  + self.internet('up', '18:20:00.000'))
+        whole, trimmed, _ = self.trim_copy(events, self.minutes('2026-10-01T17:00:00+02:00', 120),
+                                           '2026-10-01T18:00:00+02:00')
         with open(os.path.join(trimmed, 'events.csv')) as f:
-            reopened = [r['target'] for r in csv.DictReader(f) if 'before the trim' in r['detail']]
-        self.assertEqual(reopened, ['9.9.9.9'])
+            marker = next(csv.DictReader(f))
+        self.assertIn('gateway=192.168.1.1', marker['detail'])  # the router at the cut-off is kept
+        self.assert_same_figures(whole, trimmed, '18:00:00', '19:00:00')
+
+    def test_a_clock_step_before_the_cut_off_starts_the_outage_again(self):
+        events = ('2026-10-01T17:00:00.000+02:00,monitor,start,,iface=eth0 gateway=192.168.1.1\n'
+                  + self.internet('down', '17:50:00.400')
+                  + '2026-10-01T17:59:00.000+02:00,monitor,clock,,stepped by +300 s\n'
+                  + self.internet('up', '18:20:00.000'))
+        whole, trimmed, _ = self.trim_copy(events, self.minutes('2026-10-01T17:00:00+02:00', 90),
+                                           '2026-10-01T18:00:00+02:00')
+        self.assertTrue(all('began 2026-10-01T17:59:00+02:00 before' in r['detail'] for r in self.reopened(trimmed)))
+        self.assert_same_figures(whole, trimmed, '18:00:00', '18:30:00')
+
+    def test_the_real_start_keeps_its_fraction_and_survives_a_second_trim(self):
+        events = ('2026-10-01T17:00:00.000+02:00,monitor,start,,iface=eth0 gateway=192.168.1.1\n'
+                  + self.internet('down', '17:50:00.400')
+                  + self.internet('up', '18:40:00.000'))
+        whole, trimmed, _ = self.trim_copy(events, self.minutes('2026-10-01T17:00:00+02:00', 120),
+                                           '2026-10-01T18:00:00+02:00')
+        import subprocess
+        r = subprocess.run([sys.executable, os.path.join(ROOT, 'trim.py'), '--before', '2026-10-01T18:10:00+02:00',
+                            '--data', trimmed, '--no-backup'], capture_output=True, text=True,
+                           env=dict(os.environ, TZ='Europe/Madrid'))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        details = [r['detail'] for r in self.reopened(trimmed)]
+        self.assertEqual(len(details), 3)
+        self.assertTrue(all(d == 'began 2026-10-01T17:50:00.400000+02:00 before the trim' for d in details), details)
+        self.assert_same_figures(whole, trimmed, '18:10:00', '19:00:00')
 
     def run_trim(self, data, *extra):
         import subprocess

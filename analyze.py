@@ -467,9 +467,12 @@ def current_router(rows):
     return found[-1] if found else None
 
 
+TRIM_NOTE = re.compile(r'(?:; )?began (\S+) before the trim(, behind the previous router)?')
+
+
 def trimmed_start(row):
     """When an outage that trim.py opened again at its cut-off really began, or None."""
-    found = re.search(r'began (\S+) before the trim', row.get('detail') or '')
+    found = TRIM_NOTE.search(row.get('detail') or '')
     try:
         return parse_time(found.group(1)) if found else None
     except ValueError:
@@ -496,7 +499,7 @@ def load_outages(data_dir, include_all=False):
         t, target, kind = parse_time(r['time']), r['target'], r['event']
         if target == 'monitor':
             if kind == 'unhealthy':  # the monitor couldn't trust its own measurements: tracked like an outage
-                open_down['unhealthy'] = t
+                open_down['unhealthy'] = min(t, trimmed_start(r) or t)
                 last_seen = t
                 continue
             if kind == 'healthy':
@@ -539,7 +542,11 @@ def load_outages(data_dir, include_all=False):
         elif kind == 'down':
             # trim.py opens an outage again at its cut-off and notes when it really began: start it
             # there, so it is still counted in the period it began in. Time before the cut-off is
-            # outside every monitoring period, so it adds no downtime.
+            # outside every monitoring period, so it adds no downtime. One that began behind an
+            # earlier router is left out, as it would be untrimmed, unless all data is asked for.
+            if not include_all and 'behind the previous router' in (r.get('detail') or ''):
+                last_seen = t
+                continue
             open_down[target] = min(t, trimmed_start(r) or t)
         elif kind == 'up' and target in open_down:
             outages[target].append((open_down.pop(target), t, False))
