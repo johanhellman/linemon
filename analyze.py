@@ -467,6 +467,18 @@ def current_router(rows):
     return found[-1] if found else None
 
 
+TRIM_NOTE = re.compile(r'(?:; )?began (\S+) before the trim(, behind the previous router)?')
+
+
+def trimmed_start(row):
+    """When an outage that trim.py opened again at its cut-off really began, or None."""
+    found = TRIM_NOTE.search(row.get('detail') or '')
+    try:
+        return parse_time(found.group(1)) if found else None
+    except ValueError:
+        return None
+
+
 def load_outages(data_dir, include_all=False):
     """Return ({target: [(start, end, truncated)]}, monitoring periods).
 
@@ -487,7 +499,7 @@ def load_outages(data_dir, include_all=False):
         t, target, kind = parse_time(r['time']), r['target'], r['event']
         if target == 'monitor':
             if kind == 'unhealthy':  # the monitor couldn't trust its own measurements: tracked like an outage
-                open_down['unhealthy'] = t
+                open_down['unhealthy'] = min(t, trimmed_start(r) or t)
                 last_seen = t
                 continue
             if kind == 'healthy':
@@ -528,7 +540,15 @@ def load_outages(data_dir, include_all=False):
                 periods.append((started, run_end))
                 started = None
         elif kind == 'down':
-            open_down[target] = t
+            # trim.py opens an outage again at its cut-off and notes when it really began: start it
+            # there, so it is still counted in the period it began in. Time before the cut-off is
+            # outside every monitoring period: availability clips it, and the summary totals count
+            # only the time since the monitoring began. One that began behind an
+            # earlier router is left out, as it would be untrimmed, unless all data is asked for.
+            if not include_all and 'behind the previous router' in (r.get('detail') or ''):
+                last_seen = t
+                continue
+            open_down[target] = min(t, trimmed_start(r) or t)
         elif kind == 'up' and target in open_down:
             outages[target].append((open_down.pop(target), t, False))
         last_seen = t
@@ -893,19 +913,23 @@ def main():
     print(f'Monitoring: {first:%d/%m %H:%M} to {last:%d/%m %H:%M} '
           f'({fmt_dur(monitored)} in {len(periods)} run(s))\n')
 
-    # Outages still in progress count up to the end of the data, and are marked as such.
+    # Outages still in progress count up to the end of the data, and are marked as such. An outage
+    # trim.py opened again keeps its real start, but only its time since the monitoring began counts.
+    def since_first(s, e):
+        return max(0.0, (e - max(s, first)).total_seconds())
+
     print('Per target (outages of at least 3 s; ongoing ones counted up to the end of the data):')
     names = ['link', 'gateway', 'isp_hop1', 'isp_hop2'] + INTERNET_HOSTS + ['dns_gateway', 'dns_1.1.1.1']
     for name in names:
         ivs = [(s, e or last) for s, e, _ in outages.get(name, []) if (e or last) > s]
         ongoing = sum(1 for _, e, _ in outages.get(name, []) if e is None)
-        total = sum((e - s).total_seconds() for s, e in ivs)
-        longest = max(((e - s).total_seconds() for s, e in ivs), default=0)
+        total = sum(since_first(s, e) for s, e in ivs)
+        longest = max((since_first(s, e) for s, e in ivs), default=0)
         print(f'  {name:<12} {len(ivs):>4} outages  {fmt_dur(total):>16} total  longest {fmt_dur(longest)}'
               + ('  (still down)' if ongoing else ''))
 
     internet = intersect_all([outages.get(h, []) for h in INTERNET_HOSTS], open_end=last)
-    total = sum((e - s).total_seconds() for s, e, _ in internet)
+    total = sum(since_first(s, e) for s, e, _ in internet)
     still = sum(1 for *_, ongoing in internet if ongoing)
     print(f'\nInternet outages (all three hosts down): {len(internet)}, {fmt_dur(total)} in total'
           + (f' ({still} still in progress at the end of the data)' if still else ''))
@@ -922,7 +946,7 @@ def main():
     by_day = defaultdict(lambda: [0, 0.0])
     for s, e, ongoing in internet:
         layer = classify(s, e, outages)
-        secs = (e - s).total_seconds()
+        secs = since_first(s, e)
         by_layer[layer][0] += 1
         by_layer[layer][1] += secs
         by_day[s.strftime('%d/%m')][0] += 1

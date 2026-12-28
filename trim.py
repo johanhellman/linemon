@@ -7,8 +7,10 @@
 
 Trims events.csv, minute.csv, captures.jsonl, path.log and the raw captures/
 directories, and inserts a monitor 'start' event at the cut-off so the analyzer
-and web page count the monitoring period from there. A time without a UTC offset
-is taken as the Pi's local time.
+and web page count the monitoring period from there. An outage (or an unhealthy
+period) still going at the cut-off is opened again there, so the part after it
+still counts. A time without a UTC offset is taken as the Pi's local time; a time
+inside a minute is rounded down to the minute, so that minute's measurements stay.
 
 A backup of the whole data directory is written first, next to it
 (e.g. /var/lib/linemon-backup-20261001T183000.tar.gz) or in --backup-dir, unless
@@ -25,15 +27,77 @@ import datetime as dt
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tarfile
 
+import analyze
+
 
 def parse_time(s):
     t = dt.datetime.fromisoformat(s)
     return t if t.tzinfo else t.astimezone()  # naive = local time
+
+
+def open_at(path, cutoff):
+    """What to write at the cut-off: (rows that open again what was still open, the router then).
+
+    Replays the events before the cut-off the way the analyzer reads them: a 'down' opens an
+    outage for its target and its 'up' closes it, 'unhealthy' ... 'healthy' is tracked the same
+    way, a monitor start or stop ends everything open, and a forward clock step starts open
+    outages again at the step. An outage that began behind an earlier router is noted as such,
+    since the analyzer leaves it out unless asked for all data.
+    """
+    if not os.path.exists(path):
+        return [], None
+    with open(path, newline='') as f:
+        rows = []
+        for r in csv.DictReader(f):
+            try:
+                t = parse_time(r['time'])
+            except (TypeError, ValueError, KeyError):
+                continue  # unreadable row, e.g. cut short by a power cut
+            if t < cutoff:
+                rows.append((t, r))
+    rows.sort(key=lambda tr: tr[0])
+    opened, gateway, moved = {}, None, None
+    for t, r in rows:
+        target, kind, detail = r.get('target'), r.get('event'), r.get('detail') or ''
+        if target == 'monitor':
+            if kind == 'unhealthy':
+                opened['unhealthy'] = (analyze.trimmed_start(r) or t, r)
+            elif kind == 'healthy':
+                opened.pop('unhealthy', None)
+            elif kind in ('start', 'stop'):
+                opened.clear()
+                found = re.search(r'\bgateway=(\S+)', detail) if kind == 'start' else None
+                if found and found.group(1) != 'None':
+                    gateway = found.group(1)
+            elif kind == 'gateway':
+                new = detail.rpartition(' -> ')[2]
+                if new != 'None':
+                    if gateway not in (None, new):
+                        moved = t
+                    gateway = new
+            elif kind == 'clock' and analyze.clock_jump(r) > 0:
+                for key in [k for k in opened if k != 'unhealthy']:
+                    opened[key] = (t, opened[key][1])
+        elif kind == 'down':
+            opened[target] = (analyze.trimmed_start(r) or t, r)
+        elif kind == 'up':
+            opened.pop(target, None)
+    at = cutoff.isoformat(timespec='milliseconds')
+    rows = []
+    for key, (t, r) in opened.items():
+        note = f'began {t.isoformat()} before the trim'
+        if moved and t < moved:
+            note += ', behind the previous router'
+        detail = analyze.TRIM_NOTE.sub('', r.get('detail') or '')
+        target, kind = ('monitor', 'unhealthy') if key == 'unhealthy' else (key, 'down')
+        rows.append([at, target, kind, '', f'{detail}; {note}' if detail else note])
+    return rows, gateway
 
 
 def rewrite(path, keep_lines):
@@ -45,7 +109,7 @@ def rewrite(path, keep_lines):
     os.replace(tmp, path)
 
 
-def trim_csv(path, column, cutoff, first_row=None):
+def trim_csv(path, column, cutoff, first_rows=()):
     if not os.path.exists(path):
         return 0, 0
     with open(path, newline='') as f:
@@ -56,7 +120,7 @@ def trim_csv(path, column, cutoff, first_row=None):
     i = header.index(column)
     kept = [r for r in body if r and parse_time(r[i]) >= cutoff]
     buf = io.StringIO()
-    csv.writer(buf).writerows([header] + ([first_row] if first_row else []) + kept)
+    csv.writer(buf).writerows([header] + list(first_rows) + kept)
     rewrite(path, buf.getvalue().splitlines(keepends=True))
     return len(body) - len(kept), len(kept)
 
@@ -102,6 +166,9 @@ def main():
     args = p.parse_args()
 
     cutoff = parse_time(args.before)
+    if cutoff.second or cutoff.microsecond:
+        cutoff = cutoff.replace(second=0, microsecond=0)
+        print(f'Rounded the cut-off down to the minute, {cutoff:%H:%M}, so that minute stays measured')
     data = os.path.abspath(args.data)
     active = subprocess.run(['systemctl', 'is-active', '-q', 'linemon'], capture_output=True).returncode == 0 \
         if shutil.which('systemctl') else False
@@ -124,10 +191,12 @@ def main():
                   '  or choose another disk next time with --backup-dir.')
 
     print(f'Deleting data from before {cutoff:%Y-%m-%d %H:%M:%S %z}')
+    reopened, gateway = open_at(os.path.join(data, 'events.csv'), cutoff)
     marker = [cutoff.isoformat(timespec='milliseconds'), 'monitor', 'start', '',
-              f'data before {cutoff:%Y-%m-%d %H:%M} was deleted with trim.py']
+              f'data before {cutoff:%Y-%m-%d %H:%M} was deleted with trim.py'
+              + (f' gateway={gateway}' if gateway else '')]  # so a later move to another router is still seen
     results = {
-        'events.csv': trim_csv(os.path.join(data, 'events.csv'), 'time', cutoff, first_row=marker),
+        'events.csv': trim_csv(os.path.join(data, 'events.csv'), 'time', cutoff, first_rows=[marker, *reopened]),
         'minute.csv': trim_csv(os.path.join(data, 'minute.csv'), 'minute', cutoff),
         'captures.jsonl': trim_lines(os.path.join(data, 'captures.jsonl'), cutoff,
                                      lambda line: parse_time(json.loads(line)['time'])),
@@ -135,6 +204,8 @@ def main():
     }
     for name, (removed, kept) in results.items():
         print(f'  {name:<15} removed {removed:>6}, kept {kept:>6}')
+    if reopened:
+        print(f'  Still open at the cut-off, opened again there: {", ".join(r[1] if r[1] != "monitor" else "unhealthy" for r in reopened)}')
     print(f'  {"captures/":<15} removed {trim_capture_dirs(data, cutoff):>6} raw capture folders')
     print('Done. Start the monitor again: sudo systemctl start linemon')
 

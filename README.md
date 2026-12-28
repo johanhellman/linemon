@@ -323,8 +323,10 @@ sudo python3 /opt/linemon/trim.py --before 2026-10-01T18:00
 sudo systemctl start linemon
 ```
 
-A time without a UTC offset is the monitor's local time. The analyzer and web page then
-count the monitoring period from the cut-off.
+A time without a UTC offset is the monitor's local time, and a time inside a minute is
+rounded down to the minute. The analyzer and web page then count the monitoring period from
+the cut-off. An outage still going at the cut-off is kept from there on: trim.py opens it
+again at the cut-off, noting when it began, so it still counts in the period it began in.
 
 The backup archive is written next to the data directory, on the same SD card, so it
 protects against a mistaken trim but not against the card failing; trim.py reminds you
