@@ -447,7 +447,7 @@ time or target.
 | `target` | `link`, `gateway`, `isp_hop1`, `isp_hop2`, `1.1.1.1`, `8.8.8.8`, `9.9.9.9`, `dns_gateway`, `dns_1.1.1.1`, or `monitor` |
 | `event` | `down` or `up` for targets. `start`, `stop`, `gateway` (router changed), `unhealthy`, `healthy` or `clock` (the clock stepped) for `monitor`. |
 | `duration_s` | On `up` rows: seconds since the first failed probe |
-| `detail` | On `down`: the last address that answered. On `up`: the address that answered. On `monitor` rows: the interface and router, and on `start` (since 0.1.0) the linemon version that started, e.g. `iface=eth0 gateway=192.0.2.1 version=0.1.0-3-gabc1234`; for `unhealthy` the reasons ([health](#the-monitors-own-health)); for `clock` the step, e.g. `stepped by +2640 s`. |
+| `detail` | On `down`: the last address that answered. On `up`: the address that answered. On `monitor` rows: the interface and router, and on `start` (since 0.1.0) the linemon version that started, e.g. `iface=eth0 gateway=192.0.2.1 version=0.1.0-3-gabc1234`; for `unhealthy` the reasons ([health](#the-monitors-own-health)); for `clock` the step, e.g. `stepped by +2640 s`. An outage `trim.py` kept across its cut-off has a `down` (or `unhealthy`) row at the cut-off whose detail ends `began <ISO time> before the trim`, plus `, behind the previous router` if it began before a move to another router: the analyzer starts the outage at that time (and leaves the second kind out unless asked for all data), counting only its time since the monitoring began; a later trim keeps the original time. |
 
 ### `minute.csv`
 

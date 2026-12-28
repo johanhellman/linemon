@@ -2739,6 +2739,18 @@ class Trim(unittest.TestCase):
         self.assertTrue(all('began 2026-10-01T17:59:00+02:00 before' in r['detail'] for r in self.reopened(trimmed)))
         self.assert_same_figures(whole, trimmed, '18:00:00', '18:30:00')
 
+    def test_the_summary_counts_only_the_time_since_the_cut_off(self):
+        events = ('2026-10-01T17:00:00.000+02:00,monitor,start,,iface=eth0 gateway=192.168.1.1\n'
+                  + self.internet('down', '17:50:00.000') + self.internet('up', '18:20:00.000'))
+        _, trimmed, _ = self.trim_copy(events, self.minutes('2026-10-01T17:00:00+02:00', 90),
+                                       '2026-10-01T18:00:00+02:00')
+        import subprocess
+        r = subprocess.run([sys.executable, os.path.join(ROOT, 'analyze.py'), trimmed],
+                           capture_output=True, text=True, env=dict(os.environ, TZ='Europe/Madrid'))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        line = next(l for l in r.stdout.splitlines() if l.startswith('Internet outages'))
+        self.assertIn(analyze.fmt_dur(1200), line)  # 18:00-18:20, not the 30 min since 17:50
+
     def test_the_real_start_keeps_its_fraction_and_survives_a_second_trim(self):
         events = ('2026-10-01T17:00:00.000+02:00,monitor,start,,iface=eth0 gateway=192.168.1.1\n'
                   + self.internet('down', '17:50:00.400')
