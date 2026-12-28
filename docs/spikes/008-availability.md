@@ -142,7 +142,8 @@ Spike #10 (evidence report) and #15 (metrics) then use these definitions unchang
     deleted, so the kept `up` row has nothing to close. In the test, an outage that ran
     past the cut-off for 1 h 33 min vanished from downtime and availability. trim.py should (#101)
     write a `down` row at the cut-off for every target (and an `unhealthy` row) still down
-    at that moment.
+    at that moment. **Done (#101):** it does, noting when the outage began, and the analyzer
+    starts the outage there, so figures after the cut-off match the untrimmed data.
   - **A mid-minute cut-off drops that minute's row** while keeping its events, so up to 59 s
     count as unknown rather than observed. Minor. trim.py could round the cut-off down to
-    the minute, or keep the cut-off minute's rows.
+    the minute, or keep the cut-off minute's rows. **Done (#101):** it rounds down.

@@ -467,6 +467,15 @@ def current_router(rows):
     return found[-1] if found else None
 
 
+def trimmed_start(row):
+    """When an outage that trim.py opened again at its cut-off really began, or None."""
+    found = re.search(r'began (\S+) before the trim', row.get('detail') or '')
+    try:
+        return parse_time(found.group(1)) if found else None
+    except ValueError:
+        return None
+
+
 def load_outages(data_dir, include_all=False):
     """Return ({target: [(start, end, truncated)]}, monitoring periods).
 
@@ -528,7 +537,10 @@ def load_outages(data_dir, include_all=False):
                 periods.append((started, run_end))
                 started = None
         elif kind == 'down':
-            open_down[target] = t
+            # trim.py opens an outage again at its cut-off and notes when it really began: start it
+            # there, so it is still counted in the period it began in. Time before the cut-off is
+            # outside every monitoring period, so it adds no downtime.
+            open_down[target] = min(t, trimmed_start(r) or t)
         elif kind == 'up' and target in open_down:
             outages[target].append((open_down.pop(target), t, False))
         last_seen = t

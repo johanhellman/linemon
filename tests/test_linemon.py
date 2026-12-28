@@ -2611,7 +2611,10 @@ class Trim(unittest.TestCase):
 
         outages, periods = analyze.load_outages(data)
         self.assertEqual(periods[0][0].isoformat(), '2026-10-01T18:00:00+02:00')  # counted from the cut-off
-        self.assertEqual(list(outages), ['9.9.9.9'])  # the straddling outage has no start, so it's dropped
+        self.assertEqual(sorted(outages), ['8.8.8.8', '9.9.9.9'])
+        straddling = outages['8.8.8.8'][0]  # opened again at the cut-off, keeping when it really began
+        self.assertEqual((straddling[0].isoformat(), straddling[1].isoformat()),
+                         ('2026-10-01T17:59:50+02:00', '2026-10-01T18:00:20+02:00'))
         self.assertEqual(analyze.last_minute_end(data).strftime('%H:%M'), '18:32')
         with open(os.path.join(data, 'minute.csv')) as f:
             self.assertEqual(len(f.readlines()), 3)  # header + 18:00 + 18:31
@@ -2619,6 +2622,74 @@ class Trim(unittest.TestCase):
         with open(os.path.join(data, 'path.log')) as f:
             self.assertEqual(len(f.readlines()), 1)
         self.assertEqual(os.listdir(os.path.join(data, 'captures')), ['20261001T183000-outage-start'])
+
+    def trim_copy(self, events, minutes, before):
+        """Two copies of the same data: one untouched, one trimmed at `before`."""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        dirs = []
+        for name in ('whole', 'trimmed'):
+            d = os.path.join(tmp, name)
+            os.makedirs(d)
+            with open(os.path.join(d, 'events.csv'), 'w') as f:
+                f.write('time,target,event,duration_s,detail\n' + events)
+            with open(os.path.join(d, 'minute.csv'), 'w') as f:
+                f.write('minute,target,sent,lost,rtt_avg_ms,rtt_max_ms\n' + minutes)
+            dirs.append(d)
+        import subprocess
+        r = subprocess.run([sys.executable, os.path.join(ROOT, 'trim.py'), '--before', before,
+                            '--data', dirs[1], '--no-backup'], capture_output=True, text=True,
+                           env=dict(os.environ, TZ='Europe/Madrid'))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return dirs[0], dirs[1], r.stdout
+
+    @staticmethod
+    def minutes(start, count):
+        t0 = dt.datetime.fromisoformat(start)
+        return ''.join(f'{(t0 + dt.timedelta(minutes=i)).isoformat()},link,60,0,,\n' for i in range(count))
+
+    def test_an_outage_going_on_at_the_cut_off_still_counts_after_it(self):
+        events = ('2026-10-01T17:00:00.000+02:00,monitor,start,,iface=eth0 gateway=192.168.1.1\n'
+                  '2026-10-01T17:50:00.000+02:00,1.1.1.1,down,,1.1.1.1\n'      # an internet outage across the cut-off
+                  '2026-10-01T17:50:00.200+02:00,8.8.8.8,down,,8.8.8.8\n'
+                  '2026-10-01T17:50:00.400+02:00,9.9.9.9,down,,9.9.9.9\n'
+                  '2026-10-01T17:55:00.000+02:00,monitor,unhealthy,,clock\n'    # and an unhealthy period
+                  '2026-10-01T18:05:00.000+02:00,monitor,healthy,,\n'
+                  '2026-10-01T18:20:00.000+02:00,1.1.1.1,up,1800,1.1.1.1\n'
+                  '2026-10-01T18:20:00.000+02:00,8.8.8.8,up,1800,8.8.8.8\n'
+                  '2026-10-01T18:20:00.000+02:00,9.9.9.9,up,1800,9.9.9.9\n'
+                  '2026-10-01T17:40:00.000+02:00,dns_gateway,down,,192.168.1.1\n'  # closed before: not opened again
+                  '2026-10-01T17:41:00.000+02:00,dns_gateway,up,60,192.168.1.1\n')
+        whole, trimmed, out = self.trim_copy(events, self.minutes('2026-10-01T17:00:00+02:00', 120),
+                                             '2026-10-01T18:00:30+02:00')     # mid-minute too
+        self.assertIn('Rounded the cut-off down to the minute, 18:00', out)
+        self.assertIn('opened again there', out)
+        lo = dt.datetime.fromisoformat('2026-10-01T18:00:00+02:00')
+        hi = dt.datetime.fromisoformat('2026-10-01T19:00:00+02:00')
+        a = analyze.availability(whole, lo, hi, now=hi)
+        b = analyze.availability(trimmed, lo, hi, now=hi)
+        self.assertEqual(a, b)  # the same figures, outage count and MTTR included
+        with open(os.path.join(trimmed, 'events.csv')) as f:
+            reopened = [r for r in csv.DictReader(f) if 'before the trim' in r['detail']]
+        self.assertEqual(sorted((r['target'], r['event']) for r in reopened),
+                         [('1.1.1.1', 'down'), ('8.8.8.8', 'down'), ('9.9.9.9', 'down'), ('monitor', 'unhealthy')])
+        self.assertTrue(all(r['time'].startswith('2026-10-01T18:00:00.000') for r in reopened))
+        self.assertIn('clock; began 2026-10-01T17:55:00+02:00 before the trim',
+                      [r['detail'] for r in reopened if r['event'] == 'unhealthy'])
+
+    def test_a_restart_or_a_router_move_before_the_cut_off_ends_what_was_open(self):
+        events = ('2026-10-01T17:00:00.000+02:00,monitor,start,,iface=eth0 gateway=192.168.1.1\n'
+                  '2026-10-01T17:10:00.000+02:00,1.1.1.1,down,,\n'
+                  '2026-10-01T17:20:00.000+02:00,monitor,stop,,\n'
+                  '2026-10-01T17:21:00.000+02:00,monitor,start,,iface=eth0 gateway=192.168.1.1\n'
+                  '2026-10-01T17:30:00.000+02:00,8.8.8.8,down,,\n'
+                  '2026-10-01T17:40:00.000+02:00,monitor,gateway,,192.168.1.1 -> 10.0.0.1\n'
+                  '2026-10-01T17:45:00.000+02:00,9.9.9.9,down,,\n')
+        _, trimmed, _ = self.trim_copy(events, self.minutes('2026-10-01T17:00:00+02:00', 70),
+                                       '2026-10-01T18:00:00+02:00')
+        with open(os.path.join(trimmed, 'events.csv')) as f:
+            reopened = [r['target'] for r in csv.DictReader(f) if 'before the trim' in r['detail']]
+        self.assertEqual(reopened, ['9.9.9.9'])
 
     def run_trim(self, data, *extra):
         import subprocess
