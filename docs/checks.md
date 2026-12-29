@@ -252,12 +252,13 @@ twice. As everywhere else, only data since the last move to another router is us
 | Slow round-trip time | The 95th percentile of the same averages: 5 % of the minutes were slower |
 | Short loss, internet | Minutes in which two or more of the three internet hosts lost a probe. Loss on one host alone is usually that host, not the line, and isn't shown. |
 | Short loss, ISP hop 1 only | Other minutes in which ISP hop 1 lost a probe. It is kept apart because it can also mean that router was slow to answer pings while the line was fine. |
-| Minutes used | The minutes the short loss was judged on: those clean on all three internet hosts, out of all minutes in the period. The rest had an outage or weren't measured. |
+| Short loss judged on | The minutes clean on all three internet hosts, out of all minutes in the period. The rest had an outage or weren't measured. The round-trip times use each target's own clean minutes, so they can rest on more. |
 
 - **"Not measured" is not zero.** It is shown when no clean minute has the figure, for example the
   round-trip time of a hop checked with a limited TTL, which has none (see [`minute.csv`](#minutecsv)).
 - **Speed tests are not left out.** They load the line for about 20 seconds, so they can make a
-  minute look slower, but at four a day they don't move the figures.
+  minute look slower. At four a day that hardly moves the figures, unless there are few clean minutes
+  (just after the monitoring began, or on a day of long outages).
 - The figures are worked out at most every 5 minutes; the card says when.
 
 The reasoning is in [docs/spikes/012-quality.md](spikes/012-quality.md).

@@ -210,7 +210,7 @@ QUALITY_MAX_AGE = 300  # seconds: figures over a day or a week hardly move, and 
 _quality_memo = {}
 
 
-def quality(data_dir, now, outages, since):
+def quality(data_dir, now, since):
     """analyze.quality, kept for QUALITY_MAX_AGE unless the monitoring began anew or minute.csv was replaced (trim.py)."""
     try:
         inode = os.stat(os.path.join(data_dir, 'minute.csv')).st_ino
@@ -218,7 +218,7 @@ def quality(data_dir, now, outages, since):
         inode = None
     key = (data_dir, since, inode)
     if _quality_memo.get('key') != key or clock() - _quality_memo['at'] >= QUALITY_MAX_AGE:
-        windows = analyze.quality(data_dir, now, outages, since)
+        windows = analyze.quality(data_dir, now, since)
         for w in windows:
             for layer in w['layers']:
                 layer['label'] = LABELS.get(layer['target'], f'Internet ({layer["target"]})')
@@ -294,7 +294,7 @@ def status(data_dir):
             'outages': internet_rows[:OUTAGES_SHOWN],
         },
         'series': minute_series(data_dir, day_ago),
-        'quality': quality(data_dir, now, outages, since) if since else None,
+        'quality': quality(data_dir, now, since) if since else None,
         'speedtests': [speedtest_row(t) for t in reversed(tests)][:30],
         'speedtest_latest': next((speedtest_row(t) for t in reversed(tests) if t['event'] == 'result'), None),
         'speedtest_button': speedtest_button(tests, now),
@@ -476,8 +476,8 @@ canvas { width:100%; height:150px; display:block }
       <p class="small muted">"Quality between outages" uses only clean minutes: a full minute of probes, no outage of that
         target in it, and the monitor healthy. Short loss is a minute in which probes were lost but too few in a row to count
         as an outage: on two or more of the three internet hosts (one host alone is usually that host), or on ISP hop 1 only,
-        which can also mean that router was slow to answer pings while the line was fine. "Minutes used" says how much of the
-        period the short loss was judged on. The figures are worked out every 5 minutes.</p>
+        which can also mean that router was slow to answer pings while the line was fine. "Short loss judged on" says how many of the
+        period's minutes were clean on all three hosts. The figures are worked out every 5 minutes.</p>
       <p class="small muted">"Speed tests" (only if set up): an Ookla speed test over the monitor's cable, every 6 hours
         and by hand. It loads the line for about 20 seconds and is never started while the line is already down. An
         outage that overlaps a test is marked "during a speed test" but still counted: the test may have caused it. If the
@@ -651,7 +651,7 @@ async function refresh() {
       x.typical_ms == null ? 'not measured' : `${x.typical_ms.toFixed(1)} / ${x.slow_ms.toFixed(1)} ms`)], ['', ...num])));
     qb.appendChild(row(['Short loss, internet', ...q.windows.map(w => mins(w.loss_internet))], ['', ...num]));
     qb.appendChild(row(['Short loss, ISP hop 1 only', ...q.windows.map(w => mins(w.loss_hop_only))], ['', ...num]));
-    qb.appendChild(row(['Minutes used', ...q.windows.map(w => `${n(w.minutes)} of ${n(w.of)}`)], ['muted', ...num.map(c => c + ' muted')]));
+    qb.appendChild(row(['Short loss judged on', ...q.windows.map(w => `${n(w.minutes)} of ${n(w.of)} min`)], ['muted', ...num.map(c => c + ' muted')]));
     document.getElementById('quality-head').replaceChildren(qh);
     document.getElementById('quality').replaceChildren(qb);
     document.getElementById('quality-meta').textContent = 'Worked out at ' + fmtTime(q.time) + '.';

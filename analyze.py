@@ -860,13 +860,15 @@ def _busy_minutes(intervals, lo, hi):
     return busy
 
 
-def quality(data_dir, now, outages, since):
+def quality(data_dir, now, since):
     """Round-trip times and short loss between outages, for each of QUALITY_WINDOWS up to `now`.
 
     Only clean minutes count, per target: a full minute of probes, no outage of that target in the
     minute, and the monitor healthy. `since` is when the monitoring began (load_outages).
     """
     lo = max(since, now - QUALITY_WINDOWS[-1][1])
+    # All data, so that what was already down (or unhealthy) when the router changed is left out until it ends.
+    outages, _ = load_outages(data_dir, include_all=True)
     targets = ['gateway', 'isp_hop1'] + INTERNET_HOSTS
     unhealthy = _busy_minutes(outages.get('unhealthy', []), lo, now)
     busy = {t: unhealthy | _busy_minutes(outages.get(t, []), lo, now) for t in targets}
@@ -912,10 +914,11 @@ def quality(data_dir, now, outages, since):
         layers = []
         for target in QUALITY_LAYERS:
             rtts = [rtt for m, (_, rtt) in clean[target].items() if m >= start and rtt is not None]
+            slow = statistics.quantiles(rtts, n=100)[94] if len(rtts) > 1 else rtts[0] if rtts else None
             layers.append({
                 'target': target,
                 'typical_ms': round(statistics.median(rtts), 1) if rtts else None,
-                'slow_ms': round(statistics.quantiles(rtts, n=100)[94] if len(rtts) > 1 else rtts[0], 1) if rtts else None,
+                'slow_ms': round(min(slow, max(rtts)), 1) if rtts else None,  # with few minutes it extrapolates
             })
         used = count(judged)
         result.append({'window': name, 'minutes': used, 'of': round(span.total_seconds() / 60), 'layers': layers,

@@ -2415,7 +2415,7 @@ class PageScript(unittest.TestCase):
             'ISP router|0.5 / 0.5 ms|0.5 / 0.5 ms', 'ISP hop 1|not measured|not measured',
             'Internet (1.1.1.1)|8.0 / 8.0 ms|8.0 / 8.0 ms', 'Short loss, internet|1 minute|1 minute',
             'Short loss, ISP hop 1 only|not measured|not measured'])
-        self.assertRegex(rows[5], r'^Minutes used\|30 of 1.?440\|30 of 10.?080$')
+        self.assertRegex(rows[5], r'^Short loss judged on\|30 of 1.?440 min\|30 of 10.?080 min$')
         self.assertIn('Worked out at ', meta)
 
     def test_speed_tests_card(self):
@@ -2456,7 +2456,7 @@ class Quality(unittest.TestCase):
         """Windows by name, for `hours` of steady minutes with self.changes {(minutes ago, target): (sent, lost, rtt)}."""
         with open(os.path.join(self.tmp, 'events.csv'), 'w') as f:
             f.write('time,target,event,duration_s,detail\n')
-            f.writelines(f'{t.isoformat()},{target},{event},,\n' for t, target, event in sorted(self.events))
+            f.writelines(f'{t.isoformat()},{target},{event},,{"".join(detail)}\n' for t, target, event, *detail in sorted(self.events))
         base = {'gateway': 1.0, 'isp_hop1': 5.0, '1.1.1.1': 8.0, '8.8.8.8': 9.0, '9.9.9.9': 9.0}
         with open(os.path.join(self.tmp, 'minute.csv'), 'w') as f:
             f.write('minute,target,sent,lost,rtt_avg_ms,rtt_max_ms\n')
@@ -2465,8 +2465,8 @@ class Quality(unittest.TestCase):
                     if target not in skip:
                         sent, lost, rtt = self.changes.get((k, target), (60, 0, rtt))
                         f.write(f'{self.ago(minutes=k).isoformat()},{target},{sent},{lost},{rtt},{rtt}\n')
-        outages, periods = analyze.load_outages(self.tmp)
-        return {w['window']: w for w in analyze.quality(self.tmp, now or self.NOW, outages, periods[0][0])}
+        periods = analyze.load_outages(self.tmp)[1]
+        return {w['window']: w for w in analyze.quality(self.tmp, now or self.NOW, periods[0][0])}
 
     def lose(self, minute, *targets):
         for target in targets:
@@ -2516,8 +2516,8 @@ class Quality(unittest.TestCase):
         self.assertEqual(self.quality()['24 h']['minutes'], 179)
         with open(os.path.join(self.tmp, 'minute.csv'), 'a') as f:
             f.write(f'{self.ago(minutes=1).isoformat()},1.1.1.1,6')  # cut short by a power cut
-        outages, periods = analyze.load_outages(self.tmp)
-        self.assertEqual(analyze.quality(self.tmp, self.NOW, outages, periods[0][0])[0]['minutes'], 179)
+        periods = analyze.load_outages(self.tmp)[1]
+        self.assertEqual(analyze.quality(self.tmp, self.NOW, periods[0][0])[0]['minutes'], 179)
 
     def test_only_since_the_monitoring_began_here(self):
         self.events = [(self.ago(minutes=60), 'monitor', 'start')]
@@ -2525,13 +2525,32 @@ class Quality(unittest.TestCase):
         w = self.quality()['7 days']
         self.assertEqual((w['minutes'], w['loss_internet']), (60, 0))
 
+    def test_what_was_down_or_unhealthy_when_the_router_changed_does_not_count(self):
+        """The summary drops what began behind the previous router; its lost probes must not turn into short loss."""
+        self.events += [(self.ago(minutes=70), host, 'down') for host in analyze.INTERNET_HOSTS]
+        self.events += [(self.ago(minutes=65), 'monitor', 'unhealthy'), (self.ago(minutes=40), 'monitor', 'healthy')]
+        self.events += [(self.ago(minutes=50), host, 'up') for host in analyze.INTERNET_HOSTS]
+        self.events[0] += ('eth0 gateway=192.168.1.1',)
+        self.events.append((self.ago(minutes=60), 'monitor', 'gateway', '192.168.1.1 -> 10.0.0.1'))
+        for k in range(70, 50, -1):
+            for host in analyze.INTERNET_HOSTS:
+                self.changes[(k, host)] = (60, 60, '')
+        self.lose(45, *analyze.INTERNET_HOSTS)  # while unhealthy
+        w = self.quality()['24 h']
+        self.assertEqual((w['minutes'], w['loss_internet']), (40, 0))
+
+    def test_slow_is_never_above_what_was_measured(self):
+        self.events = [(self.ago(minutes=2), 'monitor', 'start')]
+        self.changes = {(2, 'gateway'): (60, 0, 10.0), (1, 'gateway'): (60, 0, 20.0)}
+        self.assertEqual(self.quality()['24 h']['layers'][0]['slow_ms'], 20.0)
+
     def test_not_measured_is_not_zero(self):
         w = self.quality(skip=('isp_hop1',))['24 h']
         self.assertEqual((w['loss_internet'], w['loss_hop_only'], w['layers'][1]['typical_ms']), (0, None, None))
         w = self.quality(now=self.NOW + dt.timedelta(days=2))['24 h']  # the monitor stopped two days ago
         self.assertEqual((w['loss_internet'], w['loss_hop_only'], w['minutes'], w['layers'][0]['typical_ms']), (None, None, 0, None))
         os.remove(os.path.join(self.tmp, 'minute.csv'))
-        self.assertEqual(analyze.quality(self.tmp, self.NOW, {}, self.ago(days=30))[1]['minutes'], 0)
+        self.assertEqual(analyze.quality(self.tmp, self.NOW, self.ago(days=30))[1]['minutes'], 0)
 
     def test_the_page_keeps_the_figures_for_five_minutes(self):
         import web
@@ -2542,7 +2561,7 @@ class Quality(unittest.TestCase):
         web._quality_memo.clear()
         analyze.quality, web.clock = lambda *a: calls.append(a) or [], lambda: t[0]
         since = self.ago(days=1)
-        ask = lambda since=since: (web.quality(self.tmp, self.NOW, {}, since), len(calls))[1]  # noqa: E731
+        ask = lambda since=since: (web.quality(self.tmp, self.NOW, since), len(calls))[1]  # noqa: E731
         self.assertEqual([ask(), ask()], [1, 1])
         t[0] += web.QUALITY_MAX_AGE
         self.assertEqual(ask(), 2)
