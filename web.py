@@ -205,6 +205,27 @@ def sessions(data_dir, since, captures):
     return _sessions_memo['value']
 
 
+OUTAGES_SHOWN = 200
+QUALITY_MAX_AGE = 300  # seconds: figures over a day or a week hardly move, and a week takes a while to read on a Pi
+_quality_memo = {}
+
+
+def quality(data_dir, now, since):
+    """analyze.quality, kept for QUALITY_MAX_AGE unless the monitoring began anew or minute.csv was replaced (trim.py)."""
+    try:
+        inode = os.stat(os.path.join(data_dir, 'minute.csv')).st_ino
+    except FileNotFoundError:
+        inode = None
+    key = (data_dir, since, inode)
+    if _quality_memo.get('key') != key or clock() - _quality_memo['at'] >= QUALITY_MAX_AGE:
+        windows = analyze.quality(data_dir, now, since)
+        for w in windows:
+            for layer in w['layers']:
+                layer['label'] = LABELS.get(layer['target'], f'Internet ({layer["target"]})')
+        _quality_memo.update(key=key, at=clock(), value={'time': iso(now), 'windows': windows})
+    return _quality_memo['value']
+
+
 def status(data_dir):
     now = dt.datetime.now().astimezone()
     events = analyze.load_events(data_dir)
@@ -232,12 +253,14 @@ def status(data_dir):
     tests = analyze.load_speedtests(data_dir, now)
     internet_rows = []
     for s, e, ongoing in reversed(internet):
-        internet_rows.append({'start': iso(s), 'end': None if ongoing else iso(e), 'ongoing': ongoing,
-                              'duration_s': round((e - s).total_seconds()),
-                              'layer': analyze.classify(s, e, outages),
-                              'during': analyze.describe_during(analyze.during(s, e, outages)),
-                              'router': analyze.router_during(captures, s, e),
-                              'speedtest': bool(analyze.speedtest_during(tests, s, None if ongoing else e))})
+        r = {'start': iso(s), 'end': None if ongoing else iso(e), 'ongoing': ongoing,
+             'duration_s': round((e - s).total_seconds())}
+        if len(internet_rows) < OUTAGES_SHOWN:  # the rest only count towards the totals
+            r.update(layer=analyze.classify(s, e, outages),
+                     during=analyze.describe_during(analyze.during(s, e, outages)),
+                     router=analyze.router_during(captures, s, e),
+                     speedtest=bool(analyze.speedtest_during(tests, s, None if ongoing else e)))
+        internet_rows.append(r)
     day_ago = now - dt.timedelta(hours=24)
     last_day = [r for r in internet_rows if analyze.parse_time(r['start']) >= day_ago]
     internet_down_since = next((r['start'] for r in internet_rows if r['ongoing']), None)
@@ -268,9 +291,10 @@ def status(data_dir):
             'downtime_s': sum(r['duration_s'] for r in internet_rows),
             'last_24h': len(last_day),
             'downtime_24h_s': sum(r['duration_s'] for r in last_day),
-            'outages': internet_rows[:200],
+            'outages': internet_rows[:OUTAGES_SHOWN],
         },
         'series': minute_series(data_dir, day_ago),
+        'quality': quality(data_dir, now, since) if since else None,
         'speedtests': [speedtest_row(t) for t in reversed(tests)][:30],
         'speedtest_latest': next((speedtest_row(t) for t in reversed(tests) if t['event'] == 'result'), None),
         'speedtest_button': speedtest_button(tests, now),
@@ -342,7 +366,8 @@ h1 { font-size:20px; margin:4px 0 2px } h2 { font-size:15px; margin:0 0 10px }
 .tile b { display:block } .dot { display:inline-block; width:9px; height:9px; border-radius:50%; margin-right:6px }
 .stats { display:flex; gap:28px; flex-wrap:wrap } .stats div b { display:block; font-size:22px }
 table { width:100%; border-collapse:collapse } th, td { text-align:left; padding:5px 8px; border-bottom:1px solid var(--line) }
-th { color:var(--muted); font-weight:500; font-size:12px } td.num { text-align:right; font-variant-numeric:tabular-nums }
+th { color:var(--muted); font-weight:500; font-size:12px }
+th.num, td.num { text-align:right } td.num { font-variant-numeric:tabular-nums }
 td.nw { white-space:nowrap } td.lines { white-space:pre-line } tr.ongoing td { color:var(--bad); font-weight:600 }
 a { color:var(--gw) } .tile.stale { color:var(--muted) } .tile a { color:inherit }
 button { font:inherit; padding:4px 12px; border-radius:6px; border:1px solid var(--line); background:var(--card); color:inherit; cursor:pointer }
@@ -376,6 +401,14 @@ canvas { width:100%; height:150px; display:block }
   <div class="card"><h2>Internet outages, newest first</h2>
     <div class="scroll"><table><thead><tr><th>Start</th><th>End</th><th class="num">Duration</th><th>Where it broke</th><th>Router said</th></tr></thead>
     <tbody id="outages"></tbody></table></div></div>
+
+  <div class="card" id="quality-card" hidden>
+    <h2>Quality between outages</h2>
+    <div class="scroll"><table><thead><tr id="quality-head"></tr></thead><tbody id="quality"></tbody></table></div>
+    <p class="small muted" style="margin:8px 0 0">Round-trip times are typical / slow: half of the minutes were faster than the first
+      figure, and 95 % faster than the second. Minutes with an outage are left out; those are under Internet outages.</p>
+    <p class="small muted" id="quality-meta" style="margin:4px 0 0"></p>
+  </div>
 
   <div class="card" id="router-card" hidden>
     <h2>What the router reports</h2>
@@ -440,6 +473,11 @@ canvas { width:100%; height:150px; display:block }
         power (Rx, to the whole dBm) when the router reports it, and whether the router has an internet address.
         Each line is one state, in order, with the time since the outage began
         from when it was first seen until the next state was (about 30 s precise).</p>
+      <p class="small muted">"Quality between outages" uses only clean minutes: a full minute of probes, no outage of that
+        target in it, and the monitor healthy. Short loss is a minute in which probes were lost but too few in a row to count
+        as an outage: on two or more of the three internet hosts (one host alone is usually that host), or on ISP hop 1 only,
+        which can also mean that router was slow to answer pings while the line was fine. "Short loss judged on" says how many of the
+        period's minutes were clean on all three hosts. The figures are worked out every 5 minutes.</p>
       <p class="small muted">"Speed tests" (only if set up): an Ookla speed test over the monitor's cable, every 6 hours
         and by hand. It loads the line for about 20 seconds and is never started while the line is already down. An
         outage that overlaps a test is marked "during a speed test" but still counted: the test may have caused it. If the
@@ -600,6 +638,24 @@ async function refresh() {
     document.getElementById('sessions').replaceChildren(sb);
   }
   document.getElementById('outages').replaceChildren(ob);
+
+  const q = d.quality, qc = document.getElementById('quality-card');
+  qc.hidden = !q || !q.windows.some(w => w.minutes || w.layers.some(l => l.typical_ms != null));
+  if (!qc.hidden) {
+    const num = q.windows.map(() => 'num nw'), n = v => v.toLocaleString();
+    const mins = v => v == null ? 'not measured' : v + (v === 1 ? ' minute' : ' minutes');
+    const qh = document.createDocumentFragment(), qb = document.createDocumentFragment();
+    ['', ...q.windows.map(w => 'Last ' + w.window)].forEach((t, i) => {
+      const th = document.createElement('th'); th.textContent = t; if (i) th.className = 'num'; qh.appendChild(th); });
+    q.windows[0].layers.forEach((l, i) => qb.appendChild(row([l.label, ...q.windows.map(w => w.layers[i]).map(x =>
+      x.typical_ms == null ? 'not measured' : `${x.typical_ms.toFixed(1)} / ${x.slow_ms.toFixed(1)} ms`)], ['', ...num])));
+    qb.appendChild(row(['Short loss, internet', ...q.windows.map(w => mins(w.loss_internet))], ['', ...num]));
+    qb.appendChild(row(['Short loss, ISP hop 1 only', ...q.windows.map(w => mins(w.loss_hop_only))], ['', ...num]));
+    qb.appendChild(row(['Short loss judged on', ...q.windows.map(w => `${n(w.minutes)} of ${n(w.of)} min`)], ['muted', ...num.map(c => c + ' muted')]));
+    document.getElementById('quality-head').replaceChildren(qh);
+    document.getElementById('quality').replaceChildren(qb);
+    document.getElementById('quality-meta').textContent = 'Worked out at ' + fmtTime(q.time) + '.';
+  }
 
   const sc = document.getElementById('speed-card'), tests = d.speedtests || [], btn = d.speedtest_button;
   sc.hidden = !tests.length && !btn;

@@ -42,6 +42,8 @@ global.__refresh().then(() => {
     meta: g('health-meta').textContent, rows: (g('health-signals').children || []).length,
     targets: (g('targets').children || []).map(t => [t.className, Object.values(t._q || {}).map(c => c.textContent + c.children.map(a => a.href || '').join('')).join('|')]),
     button: [g('speed-run-row').hidden, g('speed-run').disabled, g('speed-run').textContent],
+    quality: [g('quality-card').hidden, (g('quality-head').children || []).map(th => th.textContent),
+      (g('quality').children || []).map(tr => tr.children.map(td => td.textContent).join('|')), g('quality-meta').textContent],
     speed: [g('speed-card').hidden, g('speed-latest').textContent,
       (g('speedtests').children || []).map(tr => tr.children.map(td => td.textContent + (td.children.length ? '[' + td.children[0].href + ']' : '')).join('|'))],
   }));

@@ -23,9 +23,11 @@ import datetime as dt
 import functools
 import io
 import json
+import math
 import os
 import re
 import shutil
+import statistics
 import subprocess
 import threading
 from collections import defaultdict
@@ -347,12 +349,18 @@ def minute_rows(data_dir, since):
         size = f.seek(0, os.SEEK_END)
         f.seek(_minute_offset(f, size, since))
         text = io.TextIOWrapper(f, newline='', errors='replace')
-        for row in csv.DictReader(text, fieldnames=MINUTE_FIELDS):
-            try:
-                if parse_time(row['minute']) >= since:
-                    yield row
-            except (ValueError, TypeError):
-                continue  # the header, or a line cut short
+        last, wanted = None, False
+        for row in csv.reader(text):  # not DictReader: the page reads a day of rows for every refresh
+            if len(row) != len(MINUTE_FIELDS):
+                continue  # a line cut short
+            if row[0] != last:  # a minute's rows come together: parse its time once
+                last = row[0]
+                try:
+                    wanted = parse_time(last) >= since
+                except ValueError:
+                    wanted = False  # the header
+            if wanted:
+                yield dict(zip(MINUTE_FIELDS, row))
         text.detach()  # f is closed by the with
 
 
@@ -832,6 +840,90 @@ def availability(data_dir, lo, hi, now, include_all=False):
         'mtbf_s': up / count if count else None,
     }
     result['low_confidence'] = period > 0 and (period - seen) / period > LOW_CONFIDENCE
+    return result
+
+
+# ---- line quality between outages (definitions: docs/checks.md#quality-between-outages) ----
+
+QUALITY_LAYERS = ['gateway', 'isp_hop1', '1.1.1.1']
+QUALITY_WINDOWS = [('24 h', dt.timedelta(hours=24)), ('7 days', dt.timedelta(days=7))]
+FULL_MINUTE = 55  # probes: fewer means the monitor started, stopped or stalled in that minute
+
+
+def _busy_minutes(intervals, lo, hi):
+    """The minutes (numbered from the epoch) that any of the intervals touches within [lo, hi)."""
+    busy = set()
+    for s, e, _ in intervals:
+        s, e = max(s, lo), min(e or hi, hi)
+        if s < e:
+            busy.update(range(int(s.timestamp() // 60), math.ceil(e.timestamp() / 60)))
+    return busy
+
+
+def quality(data_dir, now, since):
+    """Round-trip times and short loss between outages, for each of QUALITY_WINDOWS up to `now`.
+
+    Only clean minutes count, per target: a full minute of probes, no outage of that target in the
+    minute, and the monitor healthy. `since` is when the monitoring began (load_outages).
+    """
+    lo = max(since, now - QUALITY_WINDOWS[-1][1])
+    # All data, so that what was already down (or unhealthy) when the router changed is left out until it ends.
+    outages, _ = load_outages(data_dir, include_all=True)
+    targets = ['gateway', 'isp_hop1'] + INTERNET_HOSTS
+    unhealthy = _busy_minutes(outages.get('unhealthy', []), lo, now)
+    busy = {t: unhealthy | _busy_minutes(outages.get(t, []), lo, now) for t in targets}
+    # target: {minute: (lost, average round-trip time or None)}, minutes numbered from the epoch. Numbers and
+    # bytes, not datetimes and csv.DictReader: a week is 90,000 rows, and the page on a Pi waits for this.
+    clean = {t: {} for t in targets}
+    by_name = {t.encode(): (clean[t], busy[t]) for t in targets}
+    first, end = math.ceil(lo.timestamp() / 60), now.timestamp() / 60
+    try:
+        f = open(os.path.join(data_dir, 'minute.csv'), 'rb')
+    except FileNotFoundError:
+        f = io.BytesIO()
+    with f:
+        size = f.seek(0, os.SEEK_END)
+        f.seek(_minute_offset(f, size, lo))
+        text, minute = None, None
+        for raw in f:
+            parts = raw.split(b',')
+            if len(parts) != len(MINUTE_FIELDS) or parts[1] not in by_name:
+                continue
+            try:
+                if parts[0] != text:  # a minute's rows come together: parse its time once
+                    minute, text = int(parse_time(parts[0].decode(errors='replace')).timestamp() // 60), parts[0]
+                sent, lost, rtt = int(parts[2]), int(parts[3]), float(parts[4]) if parts[4] else None
+            except ValueError:
+                continue  # the header, or a line cut short
+            kept, skip = by_name[parts[1]]
+            if first <= minute < end and sent >= FULL_MINUTE and minute not in skip:
+                kept[minute] = (lost, rtt)
+
+    # Short loss is judged only in minutes clean on all three hosts, so an outage's own lost probes never count.
+    judged = set.intersection(*(set(clean[h]) for h in INTERNET_HOSTS))
+    lossy = {t: {m for m, (lost, _) in clean[t].items() if lost} & judged for t in targets}
+    internet = {m for m in set().union(*(lossy[h] for h in INTERNET_HOSTS)) if sum(m in lossy[h] for h in INTERNET_HOSTS) >= 2}
+    hop_only, hop_judged = lossy['isp_hop1'] - internet, judged & set(clean['isp_hop1'])
+
+    result = []
+    for name, span in QUALITY_WINDOWS:
+        start = (now - span).timestamp() / 60
+
+        def count(minutes):
+            return sum(m >= start for m in minutes)
+        layers = []
+        for target in QUALITY_LAYERS:
+            rtts = [rtt for m, (_, rtt) in clean[target].items() if m >= start and rtt is not None]
+            slow = statistics.quantiles(rtts, n=100)[94] if len(rtts) > 1 else rtts[0] if rtts else None
+            layers.append({
+                'target': target,
+                'typical_ms': round(statistics.median(rtts), 1) if rtts else None,
+                'slow_ms': round(min(slow, max(rtts)), 1) if rtts else None,  # with few minutes it extrapolates
+            })
+        used = count(judged)
+        result.append({'window': name, 'minutes': used, 'of': round(span.total_seconds() / 60), 'layers': layers,
+                       'loss_internet': count(internet) if used else None,
+                       'loss_hop_only': count(hop_only) if count(hop_judged) else None})
     return result
 
 
