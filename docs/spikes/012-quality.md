@@ -104,7 +104,9 @@ Figures leave out outages; see Internet outages for those.
 - Follow-up issue: **#103 feat(web): a "Quality between outages" card**: typical and slow
   RTT per layer and line-level short loss, for 24 h and 7 days. It reads only the tail of
   `minute.csv`, and its clean-minute rule matches the prototype's. The report could add the
-  same table later.
+  same table later. *Built (#103), with one change: loss at the ISP hop alone has its own row,
+  because on real data it was more than half of the short-loss minutes and can also mean the
+  hop was slow to answer pings.*
 - Parked: per-second data (cost far above value). Parked unless asked for: true jitter
   columns. Add them only if someone needs jitter figures for an ISP or a VoIP problem.
 

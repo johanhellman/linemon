@@ -2400,6 +2400,24 @@ class PageScript(unittest.TestCase):
         out = self.page(raw='not json')
         self.assertEqual((out['healthBanner'][2], out['meta']), ('The monitor is not reporting its health.', 'No readable health report.'))
 
+    def test_quality_card(self):
+        self.assertTrue(self.page()['quality'][0])  # hidden while there is nothing to show
+        with open(os.path.join(self.tmp, 'minute.csv'), 'a') as f:
+            for k in range(30, 0, -1):
+                minute = (self.now.replace(second=0) - dt.timedelta(minutes=k)).isoformat()
+                for target, rtt in (('gateway', 0.5), ('1.1.1.1', 8.0), ('8.8.8.8', 9.0), ('9.9.9.9', 9.0)):
+                    f.write(f'{minute},{target},60,{int(k == 9 and target != "gateway")},{rtt},{rtt + 1}\n')
+        import web
+        web._quality_memo.clear()
+        hidden, head, rows, meta = self.page()['quality']
+        self.assertEqual((hidden, head), (False, ['', 'Last 24 h', 'Last 7 days']))
+        self.assertEqual(rows[:5], [
+            'ISP router|0.5 / 0.5 ms|0.5 / 0.5 ms', 'ISP hop 1|not measured|not measured',
+            'Internet (1.1.1.1)|8.0 / 8.0 ms|8.0 / 8.0 ms', 'Short loss, internet|1 minute|1 minute',
+            'Short loss, ISP hop 1 only|not measured|not measured'])
+        self.assertRegex(rows[5], r'^Minutes used\|30 of 1.?440\|30 of 10.?080$')
+        self.assertIn('Worked out at ', meta)
+
     def test_speed_tests_card(self):
         self.assertTrue(self.page()['speed'][0])  # hidden without tests
         t = (self.now - dt.timedelta(minutes=30)).isoformat()
@@ -2420,6 +2438,119 @@ class PageScript(unittest.TestCase):
         self.assertEqual(tile[0], 'tile stale')  # the last try was skipped
         self.assertIn('941↓ / 932↑ Mbit/s · 2.9 ms · loss n/a · 30 min ago · last try skipped: internet down', tile[1])
         self.assertIn(url, tile[1])
+
+
+class Quality(unittest.TestCase):
+    """Line quality between outages: only clean minutes count (issue #103)."""
+    NOW = dt.datetime(2026, 12, 10, 12, 0, tzinfo=dt.timezone.utc)
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.events, self.changes = [(self.ago(days=30), 'monitor', 'start')], {}
+
+    def ago(self, **kw):
+        return self.NOW - dt.timedelta(**kw)
+
+    def quality(self, hours=3, now=None, skip=()):
+        """Windows by name, for `hours` of steady minutes with self.changes {(minutes ago, target): (sent, lost, rtt)}."""
+        with open(os.path.join(self.tmp, 'events.csv'), 'w') as f:
+            f.write('time,target,event,duration_s,detail\n')
+            f.writelines(f'{t.isoformat()},{target},{event},,\n' for t, target, event in sorted(self.events))
+        base = {'gateway': 1.0, 'isp_hop1': 5.0, '1.1.1.1': 8.0, '8.8.8.8': 9.0, '9.9.9.9': 9.0}
+        with open(os.path.join(self.tmp, 'minute.csv'), 'w') as f:
+            f.write('minute,target,sent,lost,rtt_avg_ms,rtt_max_ms\n')
+            for k in range(hours * 60, 0, -1):
+                for target, rtt in base.items():
+                    if target not in skip:
+                        sent, lost, rtt = self.changes.get((k, target), (60, 0, rtt))
+                        f.write(f'{self.ago(minutes=k).isoformat()},{target},{sent},{lost},{rtt},{rtt}\n')
+        outages, periods = analyze.load_outages(self.tmp)
+        return {w['window']: w for w in analyze.quality(self.tmp, now or self.NOW, outages, periods[0][0])}
+
+    def lose(self, minute, *targets):
+        for target in targets:
+            self.changes[(minute, target)] = (60, 1, 8.0)
+
+    def test_typical_and_slow_per_window(self):
+        for k in range(1, 11):  # 10 of the last 60 minutes are slow: above 5 % of the day, below it in the week
+            self.changes[(k, 'isp_hop1')] = (60, 0, 50.0)
+        w = self.quality(hours=1)['24 h']
+        self.assertEqual([(x['target'], x['typical_ms'], x['slow_ms']) for x in w['layers']],
+                         [('gateway', 1.0, 1.0), ('isp_hop1', 5.0, 50.0), ('1.1.1.1', 8.0, 8.0)])
+        self.assertEqual((w['minutes'], w['of']), (60, 1440))
+        w = self.quality(hours=100)
+        self.assertEqual([w[k]['layers'][1]['slow_ms'] for k in ('24 h', '7 days')], [5.0, 5.0])
+        self.assertEqual([w[k]['minutes'] for k in ('24 h', '7 days')], [1440, 6000])
+
+    def test_short_loss_needs_two_hosts_and_hop_loss_is_apart(self):
+        self.lose(10, '1.1.1.1')                          # one host alone: that host
+        self.lose(20, '1.1.1.1', '9.9.9.9')
+        self.lose(30, *analyze.INTERNET_HOSTS, 'isp_hop1')  # counted once, as internet
+        self.lose(40, 'isp_hop1')
+        self.lose(50, 'isp_hop1', '8.8.8.8')
+        w = self.quality()['24 h']
+        self.assertEqual((w['loss_internet'], w['loss_hop_only'], w['minutes']), (2, 2, 180))
+
+    def test_minutes_with_an_outage_do_not_count(self):
+        """Every minute an outage touches is left out, or its lost probes would count as bad quality too."""
+        for host in analyze.INTERNET_HOSTS:
+            self.events += [(self.ago(minutes=20, seconds=-50), host, 'down'), (self.ago(minutes=18, seconds=-5), host, 'up')]
+            for k in (20, 19, 18):
+                self.changes[(k, host)] = (60, 10, 900.0)
+        self.lose(20, 'isp_hop1')  # the hop lost too few probes to be down itself
+        w = self.quality()['24 h']
+        self.assertEqual((w['loss_internet'], w['loss_hop_only'], w['minutes']), (0, 0, 177))
+        self.assertEqual(w['layers'][2]['slow_ms'], 8.0)
+
+    def test_an_ongoing_outage_and_an_unhealthy_monitor_do_not_count(self):
+        self.events += [(self.ago(minutes=5), host, 'down') for host in analyze.INTERNET_HOSTS]
+        self.events += [(self.ago(minutes=100), 'monitor', 'unhealthy'), (self.ago(minutes=90), 'monitor', 'healthy')]
+        self.lose(95, *analyze.INTERNET_HOSTS)
+        self.lose(3, *analyze.INTERNET_HOSTS)
+        w = self.quality()['24 h']
+        self.assertEqual((w['loss_internet'], w['minutes']), (0, 165))
+
+    def test_partial_minutes_and_damaged_lines_do_not_count(self):
+        self.changes[(7, '1.1.1.1')] = (54, 3, 700.0)
+        self.assertEqual(self.quality()['24 h']['minutes'], 179)
+        with open(os.path.join(self.tmp, 'minute.csv'), 'a') as f:
+            f.write(f'{self.ago(minutes=1).isoformat()},1.1.1.1,6')  # cut short by a power cut
+        outages, periods = analyze.load_outages(self.tmp)
+        self.assertEqual(analyze.quality(self.tmp, self.NOW, outages, periods[0][0])[0]['minutes'], 179)
+
+    def test_only_since_the_monitoring_began_here(self):
+        self.events = [(self.ago(minutes=60), 'monitor', 'start')]
+        self.lose(90, *analyze.INTERNET_HOSTS)
+        w = self.quality()['7 days']
+        self.assertEqual((w['minutes'], w['loss_internet']), (60, 0))
+
+    def test_not_measured_is_not_zero(self):
+        w = self.quality(skip=('isp_hop1',))['24 h']
+        self.assertEqual((w['loss_internet'], w['loss_hop_only'], w['layers'][1]['typical_ms']), (0, None, None))
+        w = self.quality(now=self.NOW + dt.timedelta(days=2))['24 h']  # the monitor stopped two days ago
+        self.assertEqual((w['loss_internet'], w['loss_hop_only'], w['minutes'], w['layers'][0]['typical_ms']), (None, None, 0, None))
+        os.remove(os.path.join(self.tmp, 'minute.csv'))
+        self.assertEqual(analyze.quality(self.tmp, self.NOW, {}, self.ago(days=30))[1]['minutes'], 0)
+
+    def test_the_page_keeps_the_figures_for_five_minutes(self):
+        import web
+        self.quality()
+        calls, t = [], [1000.0]
+        saved = (analyze.quality, web.clock)
+        self.addCleanup(lambda: (setattr(analyze, 'quality', saved[0]), setattr(web, 'clock', saved[1]), web._quality_memo.clear()))
+        web._quality_memo.clear()
+        analyze.quality, web.clock = lambda *a: calls.append(a) or [], lambda: t[0]
+        since = self.ago(days=1)
+        ask = lambda since=since: (web.quality(self.tmp, self.NOW, {}, since), len(calls))[1]  # noqa: E731
+        self.assertEqual([ask(), ask()], [1, 1])
+        t[0] += web.QUALITY_MAX_AGE
+        self.assertEqual(ask(), 2)
+        self.assertEqual(ask(self.ago(hours=1)), 3)  # another router: the monitoring began anew
+        path = os.path.join(self.tmp, 'minute.csv')
+        shutil.copy(path, path + '.new')
+        os.replace(path + '.new', path)               # as trim.py does
+        self.assertEqual(ask(self.ago(hours=1)), 4)
 
 
 class PathClassification(unittest.TestCase):

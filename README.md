@@ -251,6 +251,7 @@ Open `http://<monitor-address>:8080`. It refreshes every 10 seconds and shows:
 - whether the internet is up right now, or how long it has been down
 - the number of internet outages and downtime, last 24 hours and in total
 - lost probes per minute over the last 24 hours, for the ISP router, ISP hop 1 and the internet
+- the line's quality between outages, last 24 hours and 7 days: typical and slow round-trip times to the ISP router, ISP hop 1 and the internet, and minutes with short packet loss ([how it is worked out](docs/checks.md#quality-between-outages))
 - the status of each target
 - the internet outages, newest first, with where the path broke
 - the latest raw events, with the duration of each outage
