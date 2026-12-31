@@ -5,7 +5,7 @@
   sudo python3 /opt/linemon/trim.py --before 2026-10-01T18:00
   sudo systemctl start linemon
 
-Trims events.csv, minute.csv, captures.jsonl, path.log and the raw captures/
+Trims events.csv, minute.csv, dns.csv, captures.jsonl, path.log and the raw captures/
 directories, and inserts a monitor 'start' event at the cut-off so the analyzer
 and web page count the monitoring period from there. An outage (or an unhealthy
 period) still going at the cut-off is opened again there, so the part after it
@@ -118,7 +118,13 @@ def trim_csv(path, column, cutoff, first_rows=()):
         return 0, 0
     header, body = rows[0], rows[1:]
     i = header.index(column)
-    kept = [r for r in body if r and parse_time(r[i]) >= cutoff]
+    kept = []
+    for r in body:
+        try:
+            if parse_time(r[i]) >= cutoff:
+                kept.append(r)
+        except (ValueError, IndexError):
+            continue  # unreadable row, e.g. cut short by a power cut
     buf = io.StringIO()
     csv.writer(buf).writerows([header] + list(first_rows) + kept)
     rewrite(path, buf.getvalue().splitlines(keepends=True))
@@ -198,6 +204,7 @@ def main():
     results = {
         'events.csv': trim_csv(os.path.join(data, 'events.csv'), 'time', cutoff, first_rows=[marker, *reopened]),
         'minute.csv': trim_csv(os.path.join(data, 'minute.csv'), 'minute', cutoff),
+        'dns.csv': trim_csv(os.path.join(data, 'dns.csv'), 'minute', cutoff),
         'captures.jsonl': trim_lines(os.path.join(data, 'captures.jsonl'), cutoff,
                                      lambda line: parse_time(json.loads(line)['time'])),
         'path.log': trim_lines(os.path.join(data, 'path.log'), cutoff, lambda line: parse_time(line.split()[0])),

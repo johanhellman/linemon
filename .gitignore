@@ -8,5 +8,6 @@ linemon-data/
 linemon-backup-*/
 captures.jsonl
 path.log
+dns.csv
 health.json
 .claude/worktrees/

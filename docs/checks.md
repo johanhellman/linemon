@@ -98,12 +98,16 @@ three are down at the same time.
 ### `dns_gateway` and `dns_1.1.1.1`: name lookups
 
 A DNS query (type A) over UDP port 53, sent to the ISP router and to 1.1.1.1. The name
-is random every time (`lm<random hex>.google.com`), so no cache can answer it: the
-query has to reach a real resolver upstream. Up if a reply with the matching query ID
-arrives within 1 second with the answer code NOERROR or NXDOMAIN (both prove an upstream
-resolver answered). SERVFAIL, a malformed reply or no reply count as failure.
+is random every time (`lm<random hex>.google.com`), so no cache can answer it. Up if a
+reply with the matching query ID arrives within 1 second with the answer code NOERROR or
+NXDOMAIN. SERVFAIL, a malformed reply or no reply count as failure.
 
-These show whether name lookups fail together with the rest, or on their own.
+These show whether name lookups fail together with the rest, or on their own. **`dns_gateway`
+being up doesn't prove that the line works:** some ISP routers answer lookups themselves while
+their line is down. A round-trip time far below the usual one is a sign of that. Outages are
+never decided by the DNS checks. The result of every lookup is counted in [`dns.csv`](#dnscsv),
+where a private address points to an answer the router made up. NXDOMAIN alone doesn't show who
+answered: a router can make that up too.
 
 ## From probes to outages
 
@@ -460,7 +464,7 @@ that fails is logged to the journal with how long it waited, never with the pass
 All in `/var/lib/linemon`. Times are ISO 8601 in local time with the UTC offset, e.g.
 `2026-10-01T16:33:05.256+02:00`.
 
-A power cut can leave the last line of `events.csv` or `minute.csv` half written. When
+A power cut can leave the last line of `events.csv`, `minute.csv` or `dns.csv` half written. When
 the monitor starts it ends such a line, so the next row isn't glued on to it; the half
 row stays in the file and the analyzer and web page skip it, because it has no usable
 time or target.
@@ -480,6 +484,21 @@ time or target.
 One row per target and minute: `minute`, `target`, `sent`, `lost`, `rtt_avg_ms`,
 `rtt_max_ms`. Round-trip times are empty for the hop targets (a "Time to live exceeded"
 reply carries no round-trip time in `ping`'s output) and the cable check.
+
+### `dns.csv`
+
+What every DNS lookup got, up or down: one row per minute, DNS target and kind of answer, as
+`minute`, `target`, `answer`, `count`, e.g. `2026-10-01T16:33:00+02:00,dns_gateway,NXDOMAIN,60`.
+A lookup is counted in the minute it ended. The address itself is not kept.
+
+| `answer` | Meaning |
+|---|---|
+| `NXDOMAIN` | The name doesn't exist: what a random name normally gives |
+| `NOERROR/public` | An address on the internet |
+| `NOERROR/private` | An address that isn't on the internet, such as the router's own: not a real answer |
+| `NOERROR/no-address`, `NOERROR/unreadable` | A reply without an IPv4 address, or one that couldn't be read |
+| `SERVFAIL`, `REFUSED`, `RCODE<n>` | An error code; the lookup counts as failed |
+| `no-reply` | No reply within 1 second, or the query couldn't be sent; the lookup counts as failed |
 
 ### `health.json`
 
