@@ -478,12 +478,17 @@ class Monitor:
             f = None
             try:
                 f, w = self._open_csv('dns.csv', DNS_HEADER)
+                size = f.tell()
                 w.writerows([*key, self.dns_counts[key]] for key in done)
                 f.close()
             except OSError as e:
                 self.warn('dns', f'cannot write dns.csv ({e}); {len(done)} row(s) kept, will retry')
                 if f:
                     self._drop_file(f)
+                    try:  # undo a partial write, or its rows are counted twice after the retry
+                        os.truncate(os.path.join(self.args.data, 'dns.csv'), size)
+                    except OSError:
+                        pass
                 for key in done[:-MAX_PENDING_MINUTES]:  # a disk that stays broken must not eat the memory
                     del self.dns_counts[key]
                 return
@@ -940,9 +945,9 @@ class Monitor:
     def report_unwritten(self):
         """Say what was lost, if the monitor stops while a file still can't be written."""
         with self.lock:
-            if self.pending_events or self.pending_minutes:
-                print(f'linemon: stopping with {len(self.pending_events)} event row(s) and {len(self.pending_minutes)} '
-                      f'minute row(s) that could not be written; they are lost', file=sys.stderr, flush=True)
+            if self.pending_events or self.pending_minutes or self.dns_counts:
+                print(f'linemon: stopping with {len(self.pending_events)} event row(s), {len(self.pending_minutes)} '
+                      f'minute row(s) and {len(self.dns_counts)} DNS row(s) that could not be written; they are lost', file=sys.stderr, flush=True)
 
 
 CONFIG_PATH = '/etc/linemon/linemon.conf'

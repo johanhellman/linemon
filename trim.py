@@ -118,7 +118,13 @@ def trim_csv(path, column, cutoff, first_rows=()):
         return 0, 0
     header, body = rows[0], rows[1:]
     i = header.index(column)
-    kept = [r for r in body if r and parse_time(r[i]) >= cutoff]
+    kept = []
+    for r in body:
+        try:
+            if parse_time(r[i]) >= cutoff:
+                kept.append(r)
+        except (ValueError, IndexError):
+            continue  # unreadable row, e.g. cut short by a power cut
     buf = io.StringIO()
     csv.writer(buf).writerows([header] + list(first_rows) + kept)
     rewrite(path, buf.getvalue().splitlines(keepends=True))

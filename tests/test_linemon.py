@@ -1473,7 +1473,7 @@ class LocalErrors(unittest.TestCase):
         with open(os.path.join(self.tmp, name), newline='') as f:
             return [line for line in f.read().split('\r\n') if line][1:]
 
-    def fail(self, errno_):
+    def failing(self, errno_):
         def broken(*a, **k):
             raise OSError(errno_, os.strerror(errno_))
         return broken
@@ -1501,7 +1501,7 @@ class LocalErrors(unittest.TestCase):
 
     def test_an_error_between_failures_does_not_reset_or_count(self):
         self.mon.probe_once('gateway', lambda: (False, None, None))
-        self.mon.probe_once('gateway', self.fail(24))
+        self.mon.probe_once('gateway', self.failing(24))
         self.mon.probe_once('gateway', lambda: (False, None, None))
         self.mon.probe_once('gateway', lambda: (False, None, None))
         self.assertEqual(len(self.rows()), 1)                              # still three failures in a row
@@ -1511,7 +1511,7 @@ class LocalErrors(unittest.TestCase):
     def test_a_failed_fsync_keeps_the_event_and_retries(self):
         import errno
         real = os.fsync
-        os.fsync = self.fail(errno.ENOSPC)
+        os.fsync = self.failing(errno.ENOSPC)
         try:
             self.mon.event(analyze.parse_time('2026-10-02T12:00:00+02:00'), 'gateway', 'down')  # must not raise
         finally:
@@ -1528,7 +1528,7 @@ class LocalErrors(unittest.TestCase):
 
     def test_a_failed_write_is_retried_by_the_maintenance_cycle(self):
         import errno
-        self.mon.events = types.SimpleNamespace(writerow=self.fail(errno.EIO))
+        self.mon.events = types.SimpleNamespace(writerow=self.failing(errno.EIO))
         self.mon.event(analyze.parse_time('2026-10-02T12:00:00+02:00'), '1.1.1.1', 'down')
         self.assertEqual(len(self.mon.pending_events), 1)
         self.assertIsNone(self.mon.events_f)                                # not trusted after an error
@@ -1540,7 +1540,7 @@ class LocalErrors(unittest.TestCase):
         now_ = linemon.now()
         for i in range(3):
             self.mon.record(now_ - dt.timedelta(minutes=5 + i), 'gateway', True, 1.0)
-        self.mon.minute = types.SimpleNamespace(writerow=self.fail(errno.ENOSPC))
+        self.mon.minute = types.SimpleNamespace(writerow=self.failing(errno.ENOSPC))
         self.mon.flush_minutes()
         self.assertEqual(len(self.mon.pending_minutes), 3)
         self.assertIn('cannot write minute.csv', self.err.getvalue())
@@ -1553,17 +1553,17 @@ class LocalErrors(unittest.TestCase):
         self.mon.pending_events = [['t', 'gateway', 'down', '', '']]
         self.mon.pending_minutes = [['m', 'gateway', 60, 0, '', '']] * 2
         self.mon.report_unwritten()
-        self.assertIn('1 event row(s) and 2 minute row(s) that could not be written', self.err.getvalue())
+        self.assertIn('1 event row(s), 2 minute row(s) and 0 DNS row(s) that could not be written', self.err.getvalue())
 
     def test_a_disk_that_stays_broken_does_not_eat_the_memory(self):
         self.mon.pending_minutes = [['2026-10-02T12:00:00+02:00', 'gateway', 60, 0, '1.0', '2.0']] * (linemon.MAX_PENDING_MINUTES + 5)
-        self.mon.minute = types.SimpleNamespace(writerow=self.fail(28))
+        self.mon.minute = types.SimpleNamespace(writerow=self.failing(28))
         self.mon.flush_minutes()
         self.assertEqual(len(self.mon.pending_minutes), linemon.MAX_PENDING_MINUTES)
         self.assertIn('dropped the 5 oldest', self.err.getvalue())
 
     def test_an_unexpected_error_does_not_end_the_target_thread(self):
-        self.mon.record = self.fail(5)                                      # a bug in the loop, not in the probe
+        self.mon.record = self.failing(5)                                      # a bug in the loop, not in the probe
         original, linemon.random.random = linemon.random.random, lambda: 0
         try:
             th = threading.Thread(target=self.mon.run_target, args=('gateway', lambda: (True, 1.0, 'x')), daemon=True)
@@ -1591,7 +1591,7 @@ class LocalErrors(unittest.TestCase):
 
     def test_the_hook_thread_survives_a_failing_capture(self):
         self.mon.args.hook, self.mon.args.hook_interval = 'unused', 1
-        self.mon.run_hook = self.fail(5)
+        self.mon.run_hook = self.failing(5)
         th = threading.Thread(target=self.mon.hook_loop, daemon=True)
         th.start()
         time.sleep(2.5)
@@ -2748,7 +2748,8 @@ class Trim(unittest.TestCase):
         with open(os.path.join(data, 'dns.csv'), 'w') as f:
             f.write('minute,target,answer,count\n'
                     '2026-10-01T17:59:00+02:00,dns_gateway,NXDOMAIN,60\n'
-                    '2026-10-01T18:00:00+02:00,dns_gateway,no-reply,60\n')
+                    '2026-10-01T18:00:00+02:00,dns_gateway,no-reply,60\n'
+                    '2026-10-01T1\n')                                    # row cut short by a power cut
         with open(os.path.join(data, 'captures.jsonl'), 'w') as f:
             f.write('{"time": "2026-10-01T17:06:04+02:00", "reason": "outage-start"}\n'
                     '{"time": "2026-10-01T18:30:00+02:00", "reason": "outage-start"}\n'
@@ -3366,9 +3367,33 @@ class DnsAnswers(unittest.TestCase):
         os.mkdir(path)  # opening it for writing fails
         with mock.patch('sys.stderr'):
             mon.flush_dns(everything=True)
+        with mock.patch('sys.stderr') as err:
+            mon.report_unwritten()  # stopping now would lose them, and says so
+        self.assertIn('DNS', ''.join(str(c) for c in err.mock_calls))
         os.rmdir(path)
         mon.flush_dns(everything=True)
         self.assertEqual([r[1:] for r in self.rows(mon)[1:]], [['dns_gateway', 'NXDOMAIN', '1']])
+
+    def test_a_partial_write_is_undone(self):
+        mon = self.monitor()
+        mon.note_dns('dns_gateway', 'NXDOMAIN')
+        mon.flush_dns(everything=True)
+        mon.note_dns('dns_gateway', 'no-reply')
+        original = mon._open_csv
+
+        def full_disk(name, header):
+            f, w = original(name, header)
+
+            def writerows(rows):
+                for row in rows:
+                    w.writerow(row)
+                f.flush()  # the row reaches the file, then the disk is full
+                raise OSError(28, 'No space left on device')
+            return f, types.SimpleNamespace(writerows=writerows)
+        with mock.patch.object(mon, '_open_csv', full_disk), mock.patch('sys.stderr'):
+            mon.flush_dns(everything=True)
+        mon.flush_dns(everything=True)
+        self.assertEqual([r[2:] for r in self.rows(mon)[1:]], [['NXDOMAIN', '1'], ['no-reply', '1']])
 
 
 class SpeedTests(unittest.TestCase):

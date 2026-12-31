@@ -106,7 +106,8 @@ These show whether name lookups fail together with the rest, or on their own. **
 being up doesn't prove that the line works:** some ISP routers answer lookups themselves while
 their line is down. A round-trip time far below the usual one is a sign of that. Outages are
 never decided by the DNS checks. The result of every lookup is counted in [`dns.csv`](#dnscsv),
-so an answer the router made up can be told from a real one.
+where a private address points to an answer the router made up. NXDOMAIN alone doesn't show who
+answered: a router can make that up too.
 
 ## From probes to outages
 
