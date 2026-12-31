@@ -14,7 +14,7 @@
 [monitor]
 # Wired interface connected to the ISP router. Probes never leave through another one.
 iface = eth0
-# Where events.csv, minute.csv, captures.jsonl and path.log are written.
+# Where events.csv, minute.csv, dns.csv, captures.jsonl and path.log are written.
 data = /var/lib/linemon
 # Seconds between probes per target.
 interval = 1.0

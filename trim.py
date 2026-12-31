@@ -5,7 +5,7 @@
   sudo python3 /opt/linemon/trim.py --before 2026-10-01T18:00
   sudo systemctl start linemon
 
-Trims events.csv, minute.csv, captures.jsonl, path.log and the raw captures/
+Trims events.csv, minute.csv, dns.csv, captures.jsonl, path.log and the raw captures/
 directories, and inserts a monitor 'start' event at the cut-off so the analyzer
 and web page count the monitoring period from there. An outage (or an unhealthy
 period) still going at the cut-off is opened again there, so the part after it
@@ -198,6 +198,7 @@ def main():
     results = {
         'events.csv': trim_csv(os.path.join(data, 'events.csv'), 'time', cutoff, first_rows=[marker, *reopened]),
         'minute.csv': trim_csv(os.path.join(data, 'minute.csv'), 'minute', cutoff),
+        'dns.csv': trim_csv(os.path.join(data, 'dns.csv'), 'minute', cutoff),
         'captures.jsonl': trim_lines(os.path.join(data, 'captures.jsonl'), cutoff,
                                      lambda line: parse_time(json.loads(line)['time'])),
         'path.log': trim_lines(os.path.join(data, 'path.log'), cutoff, lambda line: parse_time(line.split()[0])),

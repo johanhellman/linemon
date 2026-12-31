@@ -17,6 +17,7 @@ outage survives a crash or power cut. Output in --data:
 
   events.csv   one row per down/up transition, plus monitor start/stop
   minute.csv   per target and minute: probes sent, lost, average and max RTT
+  dns.csv      per DNS target and minute: how many lookups got each kind of answer, or none
   path.log     discovered hops, NTP sync and power status (start and hourly)
   health.json  whether the monitor trusts its own measurements right now (every 15 s)
   captures.jsonl  output of the --hook command, if one is set (see below)
@@ -40,6 +41,7 @@ import configparser
 import csv
 import datetime as dt
 import functools
+import ipaddress
 import json
 import os
 import random
@@ -58,6 +60,7 @@ import traceback
 INTERNET_HOSTS = ['1.1.1.1', '8.8.8.8', '9.9.9.9']
 EVENTS_HEADER = ['time', 'target', 'event', 'duration_s', 'detail']
 MINUTE_HEADER = ['minute', 'target', 'sent', 'lost', 'rtt_avg_ms', 'rtt_max_ms']
+DNS_HEADER = ['minute', 'target', 'answer', 'count']
 HEALTH_FILE = 'health.json'
 MAX_PENDING_MINUTES = 100000  # about a week of per-minute rows kept in memory if minute.csv can't be written
 TRACE_TARGET = '1.1.1.1'
@@ -172,11 +175,45 @@ def ping(host, iface, ttl=None, timeout=1):
     return False, None, None
 
 
-def dns_probe(server, iface, timeout=1.0):
+def dns_answer(data):
+    """What kind of reply a DNS server gave, never the address itself: the answer code, and for
+    NOERROR whether the first A record is a public address."""
+    rcode = data[3] & 0x0F
+    if rcode:
+        return {2: 'SERVFAIL', 3: 'NXDOMAIN', 5: 'REFUSED'}.get(rcode, f'RCODE{rcode}')
+
+    def skip_name(i):
+        while data[i]:
+            if data[i] >= 0xC0:  # a pointer to an earlier name ends this one
+                return i + 2
+            i += data[i] + 1
+        return i + 1
+
+    try:
+        questions, answers = struct.unpack('>HH', data[4:8])
+        i = 12
+        for _ in range(questions):
+            i = skip_name(i) + 4
+        for _ in range(answers):
+            i = skip_name(i)
+            rtype, _, _, length = struct.unpack('>HHIH', data[i:i + 10])
+            i += 10
+            if rtype == 1:
+                return 'NOERROR/' + ('public' if ipaddress.IPv4Address(data[i:i + length]).is_global else 'private')
+            i += length
+    except (IndexError, struct.error, ValueError):
+        return 'NOERROR/unreadable'
+    return 'NOERROR/no-address'
+
+
+def dns_probe(server, iface, timeout=1.0, seen=None):
     """A-record lookup of a random name, so no cache can answer it.
 
-    NOERROR or NXDOMAIN both prove an upstream resolver answered; SERVFAIL,
-    a malformed reply or a timeout count as failure.
+    NOERROR or NXDOMAIN count as up; SERVFAIL, a malformed reply or a timeout
+    count as failure. Up means that the server answered, not that it asked an
+    upstream resolver: some ISP routers answer lookups themselves while the line
+    is down. seen, if given, is called for every lookup with the kind of reply
+    (dns_answer), or 'no-reply'.
     """
     qid = random.getrandbits(16)
     name = f'lm{random.getrandbits(40):x}.google.com'
@@ -194,9 +231,14 @@ def dns_probe(server, iface, timeout=1.0):
                 if len(data) >= 4 and struct.unpack('>H', data[:2])[0] == qid:
                     break
         except OSError:
+            if seen:
+                seen('no-reply')
             return False, None, None
+    rtt = (time.monotonic() - t0) * 1000
+    if seen:
+        seen(dns_answer(data))
     if data[3] & 0x0F in (0, 3):
-        return True, (time.monotonic() - t0) * 1000, server
+        return True, rtt, server
     return False, None, None
 
 
@@ -281,6 +323,7 @@ class Monitor:
         self.probe_errors = {}  # target -> probes that raised an error on this machine
         self.pending_events = []   # rows that couldn't be written yet: kept and retried, never dropped
         self.pending_minutes = []
+        self.dns_counts = {}  # (minute, DNS target, kind of answer) -> lookups; kept until written
         self.warned = {}
         # health: what the monitor can see of itself (see sample_health)
         self.health = Health()
@@ -420,6 +463,33 @@ class Monitor:
                 self._drop_file(self.minute_f)
                 self.minute_f = None
 
+    def note_dns(self, name, answer):
+        key = (now().replace(second=0, microsecond=0).isoformat(), name, answer)
+        with self.lock:
+            self.dns_counts[key] = self.dns_counts.get(key, 0) + 1
+
+    def flush_dns(self, everything=False):
+        """Append the finished minutes to dns.csv. Counts stay in memory until they are written."""
+        current = now().replace(second=0, microsecond=0).isoformat()
+        with self.lock:
+            done = sorted(k for k in self.dns_counts if everything or k[0] < current)
+            if not done:
+                return
+            f = None
+            try:
+                f, w = self._open_csv('dns.csv', DNS_HEADER)
+                w.writerows([*key, self.dns_counts[key]] for key in done)
+                f.close()
+            except OSError as e:
+                self.warn('dns', f'cannot write dns.csv ({e}); {len(done)} row(s) kept, will retry')
+                if f:
+                    self._drop_file(f)
+                for key in done[:-MAX_PENDING_MINUTES]:  # a disk that stays broken must not eat the memory
+                    del self.dns_counts[key]
+                return
+            for key in done:
+                del self.dns_counts[key]
+
     def run_hook(self, reason):
         """Run --hook and append its JSON result to captures.jsonl."""
         t = now()
@@ -544,6 +614,9 @@ class Monitor:
     def probes(self):
         iface = self.iface
 
+        def dns(name, server):
+            return dns_probe(server, iface, seen=lambda answer: self.note_dns(name, answer))
+
         def hop(name):
             def probe():
                 if name not in self.hops:
@@ -561,8 +634,8 @@ class Monitor:
             'gateway': lambda: ping(self.gateway, iface) if self.gateway else None,
             'isp_hop1': hop('isp_hop1'),
             'isp_hop2': hop('isp_hop2'),
-            'dns_gateway': lambda: dns_probe(self.gateway, iface) if self.gateway else None,
-            'dns_1.1.1.1': lambda: dns_probe('1.1.1.1', iface),
+            'dns_gateway': lambda: dns('dns_gateway', self.gateway) if self.gateway else None,
+            'dns_1.1.1.1': lambda: dns('dns_1.1.1.1', '1.1.1.1'),
         }
         for host in INTERNET_HOSTS:
             targets[host] = lambda host=host: ping(host, iface)
@@ -781,6 +854,7 @@ class Monitor:
         """One 15 second cycle; returns when the path was last logged."""
         self.retry_events()
         self.flush_minutes()
+        self.flush_dns()
         gateway = default_gateway(self.iface)
         if gateway and gateway != self.gateway:
             # Pi moved to another router (e.g. installed behind the UDM, then
@@ -859,6 +933,7 @@ class Monitor:
             th.join(timeout=5)
         self.flush_minutes(everything=True)
         self.event(now(), 'monitor', 'stop')
+        self.flush_dns(everything=True)
         self.write_health(now(), {}, stopped=True)
         self.report_unwritten()
 

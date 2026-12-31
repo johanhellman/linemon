@@ -7,12 +7,14 @@ import json
 import os
 import shutil
 import socket
+import struct
 import sys
 import tempfile
 import threading
 import time
 import types
 import unittest
+from unittest import mock
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -2743,6 +2745,10 @@ class Trim(unittest.TestCase):
                     '2026-10-01T17:59:00+02:00,link,60,0,,\n'
                     '2026-10-01T18:00:00+02:00,link,60,0,,\n'
                     '2026-10-01T18:31:00+02:00,link,60,0,,\n')
+        with open(os.path.join(data, 'dns.csv'), 'w') as f:
+            f.write('minute,target,answer,count\n'
+                    '2026-10-01T17:59:00+02:00,dns_gateway,NXDOMAIN,60\n'
+                    '2026-10-01T18:00:00+02:00,dns_gateway,no-reply,60\n')
         with open(os.path.join(data, 'captures.jsonl'), 'w') as f:
             f.write('{"time": "2026-10-01T17:06:04+02:00", "reason": "outage-start"}\n'
                     '{"time": "2026-10-01T18:30:00+02:00", "reason": "outage-start"}\n'
@@ -2768,6 +2774,8 @@ class Trim(unittest.TestCase):
         self.assertEqual(analyze.last_minute_end(data).strftime('%H:%M'), '18:32')
         with open(os.path.join(data, 'minute.csv')) as f:
             self.assertEqual(len(f.readlines()), 3)  # header + 18:00 + 18:31
+        with open(os.path.join(data, 'dns.csv')) as f:
+            self.assertEqual([line.split(',')[2] for line in f], ['answer', 'no-reply'])
         self.assertEqual([c['reason'] for c in analyze.load_captures(data)], ['outage-start'])
         with open(os.path.join(data, 'path.log')) as f:
             self.assertEqual(len(f.readlines()), 1)
@@ -3259,6 +3267,108 @@ class BootClock(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class DnsAnswers(unittest.TestCase):
+    """What a DNS server replied, counted in dns.csv without changing what counts as up."""
+    NAME = b'\x02lm\x06google\x03com\x00'
+
+    def reply(self, rcode=0, records=(), qid=1):
+        data = struct.pack('>HHHHHH', qid, 0x8180 | rcode, 1, len(records), 0, 0) + self.NAME + struct.pack('>HH', 1, 1)
+        for rtype, rdata in records:
+            data += b'\xc0\x0c' + struct.pack('>HHIH', rtype, 1, 60, len(rdata)) + rdata
+        return data
+
+    def test_kinds_of_reply(self):
+        for expected, data in [
+                ('NXDOMAIN', self.reply(3)),
+                ('SERVFAIL', self.reply(2)),
+                ('RCODE4', self.reply(4)),
+                ('NOERROR/no-address', self.reply()),
+                ('NOERROR/private', self.reply(records=[(1, bytes([192, 168, 1, 1]))])),
+                ('NOERROR/public', self.reply(records=[(1, bytes([8, 8, 8, 8]))])),
+                ('NOERROR/private', self.reply(records=[(5, self.NAME), (1, bytes([10, 0, 0, 1]))])),  # behind a CNAME
+                ('NOERROR/unreadable', self.reply(records=[(1, bytes([192, 168, 1, 1]))])[:-3]),
+                ('NOERROR/unreadable', b'\0\1\x81\x80')]:
+            with self.subTest(expected=expected, length=len(data)):
+                self.assertEqual(linemon.dns_answer(data), expected)
+
+    def probe(self, rcode, records=(), seen=None):
+        test = self
+
+        class FakeSocket:
+            def __init__(self, *args): pass
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def setsockopt(self, *args): pass
+            def settimeout(self, timeout): pass
+            def sendto(self, query, address): self.qid = struct.unpack('>H', query[:2])[0]
+
+            def recvfrom(self, size):
+                if rcode is None:
+                    raise TimeoutError
+                return test.reply(rcode, records, self.qid), None
+
+        with mock.patch.object(linemon.socket, 'socket', FakeSocket), \
+                mock.patch.object(linemon, 'SO_BINDTODEVICE', 25):
+            return linemon.dns_probe('192.168.1.1', 'eth0', seen=seen)
+
+    def test_up_and_down_are_unchanged(self):
+        kinds = []
+        for rcode, up in [(0, True), (3, True), (2, False), (5, False), (None, False)]:
+            self.assertEqual(self.probe(rcode, seen=kinds.append)[0], up)
+        self.assertEqual(kinds, ['NOERROR/no-address', 'NXDOMAIN', 'SERVFAIL', 'REFUSED', 'no-reply'])
+        self.assertTrue(self.probe(0, [(1, bytes([192, 168, 1, 1]))])[0])  # the router's own answer still counts as up
+
+    def monitor(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        args = types.SimpleNamespace(iface='eth0', data=tmp, interval=1.0, threshold=3,
+                                     hook=None, hook_during=30, hook_interval=300, hook_timeout=30)
+        with mock.patch.object(linemon, 'default_gateway', lambda iface: '192.168.1.1'):
+            mon = linemon.Monitor(args)
+        self.addCleanup(lambda: [f.close() for f in (mon.events_f, mon.minute_f) if f])
+        return mon
+
+    def rows(self, mon):
+        with open(os.path.join(mon.args.data, 'dns.csv'), newline='') as f:
+            return list(csv.reader(f))
+
+    def test_every_lookup_is_counted(self):
+        mon = self.monitor()
+        clock = [dt.datetime(2026, 10, 1, 12, 0, 5).astimezone()]
+        answers = iter(['NXDOMAIN', 'NXDOMAIN', 'NOERROR/private', 'no-reply', 'NXDOMAIN'])
+
+        def fake(server, iface, seen):
+            answer = next(answers) if server == '192.168.1.1' else 'no-reply'
+            seen(answer)
+            return answer != 'no-reply', 1.0, server
+        with mock.patch.object(linemon, 'dns_probe', fake), mock.patch.object(linemon, 'now', lambda: clock[0]):
+            probes = mon.probes()
+            for _ in range(4):
+                mon.probe_once('dns_gateway', probes['dns_gateway'])
+            mon.probe_once('dns_1.1.1.1', probes['dns_1.1.1.1'])
+            clock[0] += dt.timedelta(minutes=1)
+            mon.probe_once('dns_gateway', probes['dns_gateway'])
+            mon.flush_dns()  # the minute that isn't over yet waits
+            first, second = [(clock[0] - dt.timedelta(minutes=m)).replace(second=0).isoformat() for m in (1, 0)]
+            written = [['minute', 'target', 'answer', 'count'], [first, 'dns_1.1.1.1', 'no-reply', '1'],
+                       [first, 'dns_gateway', 'NOERROR/private', '1'], [first, 'dns_gateway', 'NXDOMAIN', '2'],
+                       [first, 'dns_gateway', 'no-reply', '1']]
+            self.assertEqual(self.rows(mon), written)
+            mon.flush_dns(everything=True)  # when the monitor stops
+            self.assertEqual(self.rows(mon), written + [[second, 'dns_gateway', 'NXDOMAIN', '1']])
+
+    def test_counts_wait_for_a_disk_that_fails(self):
+        mon = self.monitor()
+        mon.note_dns('dns_gateway', 'NXDOMAIN')
+        path = os.path.join(mon.args.data, 'dns.csv')
+        os.mkdir(path)  # opening it for writing fails
+        with mock.patch('sys.stderr'):
+            mon.flush_dns(everything=True)
+        os.rmdir(path)
+        mon.flush_dns(everything=True)
+        self.assertEqual([r[1:] for r in self.rows(mon)[1:]], [['dns_gateway', 'NXDOMAIN', '1']])
 
 
 class SpeedTests(unittest.TestCase):

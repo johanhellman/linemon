@@ -31,7 +31,7 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-GROWING = ['events.csv', 'minute.csv', 'captures.jsonl', 'path.log']  # only ever appended to, except by trim.py
+GROWING = ['events.csv', 'minute.csv', 'dns.csv', 'captures.jsonl', 'path.log']  # only ever appended to, except by trim.py
 TEMPORARY = ['*.tmp', '*.new', '*.trim']  # half-written files the monitor or trim.py are about to rename
 
 # Run by python3 on the source machine (the Pi has it): every file's size, as JSON.
